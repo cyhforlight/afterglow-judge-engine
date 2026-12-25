@@ -54,7 +54,7 @@ func TestJudgeEngine_ConcurrencyLimit(t *testing.T) {
 
 		release := make(chan struct{})
 		externalFS := newGatedReadFS(release)
-		checkerModule := newFakeChecker()
+		checkerModule := &fakeChecker{}
 
 		engine := newJudgeEngine(
 			newFakeLanguage(),
@@ -93,7 +93,7 @@ func TestJudgeEngine_ConcurrencyTimeout(t *testing.T) {
 
 		engine := newJudgeEngine(
 			newFakeLanguage(),
-			newFakeChecker(),
+			&fakeChecker{},
 			externalFS,
 			1,
 		)

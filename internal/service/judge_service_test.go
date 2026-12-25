@@ -77,15 +77,8 @@ func (p *fakeCompiledProgram) Run(
 
 type fakeChecker struct {
 	materializeErr   error
-	plan             *fakeCheckerPlan
+	prepared         fakePreparedChecker
 	materializeCalls atomic.Int32
-}
-
-func newFakeChecker() *fakeChecker {
-	return &fakeChecker{plan: &fakeCheckerPlan{
-		compile:  model.CompileResult{Succeeded: true},
-		prepared: &fakePreparedChecker{result: checkerResult{Outcome: checkerAccepted}},
-	}}
 }
 
 func (c *fakeChecker) Source(checkerChoice) (checkerSource, error) {
@@ -93,20 +86,11 @@ func (c *fakeChecker) Source(checkerChoice) (checkerSource, error) {
 	if c.materializeErr != nil {
 		return nil, c.materializeErr
 	}
-	return c.plan, nil
+	return c, nil
 }
 
-type fakeCheckerPlan struct {
-	prepareErr error
-	compile    model.CompileResult
-	prepared   *fakePreparedChecker
-}
-
-func (p *fakeCheckerPlan) Compile(context.Context) (checkerCompilation, error) {
-	if p.prepareErr != nil {
-		return checkerCompilation{}, p.prepareErr
-	}
-	return checkerCompilation{checker: p.prepared, compile: p.compile}, nil
+func (c *fakeChecker) Compile(context.Context) (checkerCompilation, error) {
+	return checkerCompilation{checker: &c.prepared, status: model.JudgeStatusOK}, nil
 }
 
 type checkerCall struct {
@@ -117,8 +101,6 @@ type checkerCall struct {
 
 type fakePreparedChecker struct {
 	mu      sync.Mutex
-	result  checkerResult
-	err     error
 	results map[string]checkerResult
 	calls   []checkerCall
 }
@@ -140,7 +122,7 @@ func (c *fakePreparedChecker) Check(
 	if result, ok := c.results[actualOutput]; ok {
 		return result, nil
 	}
-	return c.result, c.err
+	return checkerResult{Verdict: model.VerdictOK}, nil
 }
 
 func testFileSystem(files map[string][]byte) fstest.MapFS {
@@ -168,7 +150,7 @@ func newTestJudgeEngineWithExternalResources(
 		languageModule = newFakeLanguage()
 	}
 	if checkerModule == nil {
-		checkerModule = newFakeChecker()
+		checkerModule = &fakeChecker{}
 	}
 	return newJudgeEngine(
 		languageModule,
@@ -233,11 +215,11 @@ func TestJudgeEngine_MultipleTestCases_MixedResults(t *testing.T) {
 		"3\n": {Verdict: model.VerdictTLE, ExitCode: 124},
 		"4\n": userOKRunResult("8\n"),
 	}}
-	checkerModule := newFakeChecker()
-	checkerModule.plan.prepared.results = map[string]checkerResult{
-		"2\n": {Outcome: checkerAccepted},
-		"4\n": {Outcome: checkerFailed, Message: "checker timed out"},
-		"8\n": {Outcome: checkerRejected, Message: "4th lines differ"},
+	checkerModule := &fakeChecker{}
+	checkerModule.prepared.results = map[string]checkerResult{
+		"2\n": {Verdict: model.VerdictOK},
+		"4\n": {Verdict: model.VerdictUKE, Message: "checker timed out"},
+		"8\n": {Verdict: model.VerdictWA, Message: "4th lines differ"},
 	}
 	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
 
@@ -260,14 +242,11 @@ func TestJudgeEngine_MultipleTestCases_MixedResults(t *testing.T) {
 	assert.True(t, result.CheckerCompile.Succeeded)
 }
 
-func TestJudgeEngine_CheckerPrepareInfrastructureFailureReturnsNoCaseResults(t *testing.T) {
-	checkerModule := newFakeChecker()
-	checkerModule.plan.prepareErr = errors.New("compiler unavailable")
-	engine := newTestJudgeEngine(nil, checkerModule)
-	req := baseJudgeRequest(
-		model.JudgeTestCase{},
-	)
-	req.CheckerSourceCode = "checker source"
+func TestJudgeEngine_InlineCheckerCompileInfrastructureErrorReturnsNoCaseResults(t *testing.T) {
+	executor := &checkerExecutorFake{compileErr: errors.New("compiler unavailable")}
+	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, nil))
+	req := baseJudgeRequest()
+	req.CheckerSourceCode = testCheckerSource
 
 	result := judgeSuccessfully(t, engine, req)
 
@@ -278,40 +257,24 @@ func TestJudgeEngine_CheckerPrepareInfrastructureFailureReturnsNoCaseResults(t *
 }
 
 func TestJudgeEngine_CheckerCompileFailureClassifiedBySource(t *testing.T) {
+	externalFS := testFileSystem(map[string][]byte{"custom.cpp": []byte("invalid checker source")})
 	tests := []struct {
 		name       string
-		configure  func(*model.JudgeRequest)
+		checker    string
+		source     string
 		wantStatus model.JudgeStatus
 	}{
-		{
-			name:       "builtin checker is a system error",
-			configure:  func(*model.JudgeRequest) {},
-			wantStatus: model.JudgeStatusSystemError,
-		},
-		{
-			name: "external checker is a system error",
-			configure: func(req *model.JudgeRequest) {
-				req.Checker = "external:custom.cpp"
-			},
-			wantStatus: model.JudgeStatusSystemError,
-		},
-		{
-			name: "inline checker is a request error",
-			configure: func(req *model.JudgeRequest) {
-				req.CheckerSourceCode = "invalid checker source"
-			},
-			wantStatus: model.JudgeStatusCheckerCompileError,
-		},
+		{name: "builtin", wantStatus: model.JudgeStatusSystemError},
+		{name: "external", checker: "external:custom.cpp", wantStatus: model.JudgeStatusSystemError},
+		{name: "inline", source: "invalid checker source", wantStatus: model.JudgeStatusCheckerCompileError},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkerModule := newFakeChecker()
-			checkerModule.plan.compile = model.CompileResult{Succeeded: false, Log: "syntax error"}
-			checkerModule.plan.prepared = nil
-			engine := newTestJudgeEngine(nil, checkerModule)
+			executor := &checkerExecutorFake{compileResult: execution.CompileResult{Log: "syntax error"}}
+			engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, externalFS))
 			req := baseJudgeRequest()
-			tt.configure(&req)
+			req.Checker, req.CheckerSourceCode = tt.checker, tt.source
 
 			result := judgeSuccessfully(t, engine, req)
 
@@ -325,54 +288,46 @@ func TestJudgeEngine_CheckerCompileFailureClassifiedBySource(t *testing.T) {
 	}
 }
 
-func TestJudgeEngine_CheckerExecutionFailureClassifiedBySource(t *testing.T) {
+func TestJudgeEngine_SharedCheckerArtifactPreservesFailureAttribution(t *testing.T) {
+	externalFS := testFileSystem(map[string][]byte{"custom.cpp": []byte(testCheckerSource)})
+	executor := &checkerExecutorFake{
+		compileResult: successfulCheckerCompile(),
+		runResult:     execution.RunResult{Verdict: model.VerdictTLE, ExtraInfo: "checker timed out"},
+	}
+	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, externalFS))
+
 	tests := []struct {
 		name        string
-		configure   func(*model.JudgeRequest)
+		checker     string
+		source      string
 		wantStatus  model.JudgeStatus
 		wantVerdict model.Verdict
 	}{
+		{name: "builtin", wantStatus: model.JudgeStatusSystemError, wantVerdict: model.VerdictUKE},
 		{
-			name:        "builtin checker is a system error",
-			configure:   func(*model.JudgeRequest) {},
-			wantStatus:  model.JudgeStatusSystemError,
-			wantVerdict: model.VerdictUKE,
-		},
-		{
-			name: "external checker is a system error",
-			configure: func(req *model.JudgeRequest) {
-				req.Checker = "external:custom.cpp"
-			},
-			wantStatus:  model.JudgeStatusSystemError,
-			wantVerdict: model.VerdictUKE,
-		},
-		{
-			name: "inline checker is a request error",
-			configure: func(req *model.JudgeRequest) {
-				req.CheckerSourceCode = "checker source"
-			},
+			name:        "inline",
+			source:      testCheckerSource,
 			wantStatus:  model.JudgeStatusCheckerExecutionError,
 			wantVerdict: model.VerdictCheckerExecutionError,
 		},
+		{
+			name:        "external",
+			checker:     "external:custom.cpp",
+			wantStatus:  model.JudgeStatusSystemError,
+			wantVerdict: model.VerdictUKE,
+		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkerModule := newFakeChecker()
-			checkerModule.plan.prepared.result = checkerResult{
-				Outcome: checkerFailed,
-				Message: "checker timed out",
-			}
-			engine := newTestJudgeEngine(nil, checkerModule)
 			req := baseJudgeRequest()
-			tt.configure(&req)
-
+			req.Checker, req.CheckerSourceCode = tt.checker, tt.source
 			result := judgeSuccessfully(t, engine, req)
 
 			assert.Equal(t, tt.wantStatus, result.Status)
 			require.Len(t, result.Cases, 1)
 			assert.Equal(t, tt.wantVerdict, result.Cases[0].Verdict)
 			assert.Equal(t, "checker timed out", result.Cases[0].ExtraInfo)
+			assert.Len(t, executor.compileRequests, 1)
 		})
 	}
 }
@@ -422,7 +377,7 @@ func TestJudgeEngine_RejectsUnmaterializableRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkerModule := newFakeChecker()
+			checkerModule := &fakeChecker{}
 			checkerModule.materializeErr = tt.materializeErr
 			engine := newTestJudgeEngineWithExternalResources(newFakeLanguage(), checkerModule, tt.externalFS)
 
@@ -445,7 +400,7 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 		{name: "unsupported language", mutate: func(req *model.JudgeRequest) { req.Language = model.Language("Rust") }, wantErr: "unsupported language"},
 		{name: "named and inline checker", mutate: func(req *model.JudgeRequest) {
 			req.Checker = "default"
-			req.CheckerSourceCode = "checker source"
+			req.CheckerSourceCode = testCheckerSource
 		}, wantErr: "checker and checkerSourceCode cannot be provided together"},
 		{name: "blank inline checker", mutate: func(req *model.JudgeRequest) {
 			req.CheckerSourceCode = " \n\t"
@@ -478,19 +433,19 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 
 func TestJudgeEngine_UserRuntimeErrorSkipsChecker(t *testing.T) {
 	program := &fakeCompiledProgram{runResult: execution.RunResult{Verdict: model.VerdictTLE, ExitCode: 124}}
-	checkerModule := newFakeChecker()
+	checkerModule := &fakeChecker{}
 	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
 
 	require.Len(t, result.Cases, 1)
 	assert.Equal(t, model.VerdictTLE, result.Cases[0].Verdict)
-	assert.Empty(t, checkerModule.plan.prepared.calls)
+	assert.Empty(t, checkerModule.prepared.calls)
 }
 
 func TestJudgeEngine_UserRunInfrastructureErrorMarksCaseUnknown(t *testing.T) {
 	program := &fakeCompiledProgram{runErr: errors.New("sandbox unavailable")}
-	checkerModule := newFakeChecker()
+	checkerModule := &fakeChecker{}
 	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
@@ -498,18 +453,14 @@ func TestJudgeEngine_UserRunInfrastructureErrorMarksCaseUnknown(t *testing.T) {
 	require.Len(t, result.Cases, 1)
 	assert.Equal(t, model.VerdictUKE, result.Cases[0].Verdict)
 	assert.Contains(t, result.Cases[0].ExtraInfo, "infrastructure error: sandbox unavailable")
-	assert.Empty(t, checkerModule.plan.prepared.calls)
+	assert.Empty(t, checkerModule.prepared.calls)
 }
 
 func TestJudgeEngine_InlineCheckerInfrastructureErrorRemainsSystemError(t *testing.T) {
-	program := &fakeCompiledProgram{runResult: userOKRunResult("42\n")}
-	checkerModule := newFakeChecker()
-	checkerModule.plan.prepared.err = errors.New("sandbox boom")
-	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
-	req := baseJudgeRequest(
-		model.JudgeTestCase{InputText: "1\n", ExpectedOutput: "42\n"},
-	)
-	req.CheckerSourceCode = "checker source"
+	executor := &checkerExecutorFake{compileResult: successfulCheckerCompile(), runErr: errors.New("sandbox boom")}
+	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, nil))
+	req := baseJudgeRequest()
+	req.CheckerSourceCode = testCheckerSource
 
 	result := judgeSuccessfully(t, engine, req)
 
@@ -533,7 +484,7 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 		"test.in":  []byte("input data"),
 		"test.out": []byte("expected output"),
 	})
-	checkerModule := newFakeChecker()
+	checkerModule := &fakeChecker{}
 	program := &fakeCompiledProgram{runResult: userOKRunResult("expected output")}
 	engine := newTestJudgeEngineWithExternalResources(
 		newFakeLanguageWithProgram(program),
@@ -553,5 +504,5 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 		input:          "input data",
 		actualOutput:   "expected output",
 		expectedOutput: "expected output",
-	}}, checkerModule.plan.prepared.calls)
+	}}, checkerModule.prepared.calls)
 }

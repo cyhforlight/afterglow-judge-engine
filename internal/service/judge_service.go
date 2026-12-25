@@ -26,13 +26,12 @@ type JudgeEngine struct {
 }
 
 type judgePlan struct {
-	sourceCode               string
-	timeLimit                uint32
-	memoryLimit              uint32
-	cases                    []caseData
-	compiler                 languageCompiler
-	checker                  checkerSource
-	checkerProvidedByRequest bool
+	sourceCode  string
+	timeLimit   uint32
+	memoryLimit uint32
+	cases       []caseData
+	compiler    languageCompiler
+	checker     checkerSource
 }
 
 type caseData struct {
@@ -169,13 +168,12 @@ func (s *JudgeEngine) materialize(
 	}
 
 	return judgePlan{
-		sourceCode:               req.SourceCode,
-		timeLimit:                req.TimeLimit,
-		memoryLimit:              req.MemoryLimit,
-		cases:                    cases,
-		compiler:                 compiler,
-		checker:                  src,
-		checkerProvidedByRequest: choice.providedByRequest(),
+		sourceCode:  req.SourceCode,
+		timeLimit:   req.TimeLimit,
+		memoryLimit: req.MemoryLimit,
+		cases:       cases,
+		compiler:    compiler,
+		checker:     src,
 	}, nil
 }
 
@@ -227,45 +225,41 @@ func executeJudgePlan(ctx context.Context, plan judgePlan) model.JudgeResult {
 			Cases:   []model.JudgeCaseResult{},
 		}
 	}
-	if !compilation.compile.Succeeded {
-		status := model.JudgeStatusSystemError
-		if plan.checkerProvidedByRequest {
-			status = model.JudgeStatusCheckerCompileError
-		} else {
-			slog.ErrorContext(ctx, "system checker compilation failed", "log", compilation.compile.Log)
+	checkerCompile := compilation.compileResult()
+	if !checkerCompile.Succeeded {
+		if compilation.status == model.JudgeStatusSystemError {
+			slog.ErrorContext(ctx, "system checker compilation failed", "log", checkerCompile.Log)
 		}
 		return model.JudgeResult{
-			Status:         status,
+			Status:         compilation.status,
 			Compile:        compileResult,
-			CheckerCompile: &compilation.compile,
+			CheckerCompile: &checkerCompile,
 			Cases:          []model.JudgeCaseResult{},
 		}
 	}
 
 	runner := caseRunner{
-		program:     program,
-		checker:     compilation.checker,
-		userChecker: plan.checkerProvidedByRequest,
-		timeLimit:   plan.timeLimit,
-		memLimit:    plan.memoryLimit,
+		program:   program,
+		checker:   compilation.checker,
+		timeLimit: plan.timeLimit,
+		memLimit:  plan.memoryLimit,
 	}
 	caseResults := runAllCases(ctx, runner, plan.cases)
 
 	return model.JudgeResult{
 		Status:         aggregateStatus(caseResults),
 		Compile:        compileResult,
-		CheckerCompile: &compilation.compile,
+		CheckerCompile: &checkerCompile,
 		Cases:          caseResults,
 	}
 }
 
 // caseRunner holds the shared state for running all test cases in one judge session.
 type caseRunner struct {
-	program     compiledProgram
-	checker     preparedChecker
-	userChecker bool // checker was supplied by the request, not bundled
-	timeLimit   uint32
-	memLimit    uint32
+	program   compiledProgram
+	checker   preparedChecker
+	timeLimit uint32
+	memLimit  uint32
 }
 
 // runAllCases executes all test cases concurrently.
@@ -306,32 +300,10 @@ func (r caseRunner) runCase(ctx context.Context, tc caseData, index int) model.J
 		)
 	}
 
-	message := checkResult.Message
-	if message == "" {
-		switch checkResult.Outcome {
-		case checkerRejected:
-			message = "checker reported wrong answer"
-		case checkerFailed:
-			message = "checker execution failed"
-		}
+	if checkResult.Verdict == model.VerdictUKE {
+		slog.ErrorContext(ctx, "system checker execution failed", "index", index, "details", checkResult.Message)
 	}
-
-	verdict := model.VerdictOK
-	switch checkResult.Outcome {
-	case checkerAccepted:
-		verdict = model.VerdictOK
-	case checkerRejected:
-		verdict = model.VerdictWA
-	case checkerFailed:
-		verdict = model.VerdictUKE
-		if r.userChecker {
-			verdict = model.VerdictCheckerExecutionError
-		} else {
-			slog.ErrorContext(ctx, "system checker execution failed", "index", index, "details", message)
-		}
-	}
-
-	return judgeCaseResultFromExecution(runResult, verdict, message)
+	return judgeCaseResultFromExecution(runResult, checkResult.Verdict, checkResult.Message)
 }
 
 func failedBeforeRun(log string) model.JudgeResult {

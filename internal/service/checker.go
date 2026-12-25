@@ -46,21 +46,18 @@ type preparedChecker interface {
 	Check(ctx context.Context, input, actualOutput, expectedOutput string) (checkerResult, error)
 }
 
-type checkerOutcome uint8
-
-const (
-	checkerFailed checkerOutcome = iota
-	checkerAccepted
-	checkerRejected
-)
-
 type checkerCompilation struct {
+	status  model.JudgeStatus
+	log     string
 	checker preparedChecker
-	compile model.CompileResult
+}
+
+func (c checkerCompilation) compileResult() model.CompileResult {
+	return model.CompileResult{Succeeded: c.status == model.JudgeStatusOK, Log: c.log}
 }
 
 type checkerResult struct {
-	Outcome checkerOutcome
+	Verdict model.Verdict
 	Message string
 }
 
@@ -71,13 +68,15 @@ type checkerEngine struct {
 }
 
 type checkerSnapshot struct {
+	kind     checkerKind
 	compiler *checkerCompiler
 	source   []byte
 }
 
 type compiledChecker struct {
-	executor execution.Executor
-	artifact execution.Artifact
+	failureVerdict model.Verdict
+	executor       execution.Executor
+	artifact       execution.Artifact
 }
 
 type checkerKind uint8
@@ -87,6 +86,13 @@ const (
 	checkerExternal
 	checkerInline
 )
+
+func (k checkerKind) failures() (model.JudgeStatus, model.Verdict) {
+	if k == checkerInline {
+		return model.JudgeStatusCheckerCompileError, model.VerdictCheckerExecutionError
+	}
+	return model.JudgeStatusSystemError, model.VerdictUKE
+}
 
 type checkerChoice struct {
 	kind  checkerKind
@@ -120,7 +126,7 @@ func (c *checkerEngine) Source(choice checkerChoice) (checkerSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &checkerSnapshot{compiler: c.compiler, source: source}, nil
+	return &checkerSnapshot{kind: choice.kind, compiler: c.compiler, source: source}, nil
 }
 
 func validateResourceFile(fsys fs.FS, name string) error {
@@ -135,11 +141,25 @@ func validateResourceFile(fsys fs.FS, name string) error {
 }
 
 func (p *checkerSnapshot) Compile(ctx context.Context) (checkerCompilation, error) {
-	checker, compileResult, err := p.compiler.prepare(ctx, p.source)
+	out, err := p.compiler.compile(ctx, p.source)
 	if err != nil {
 		return checkerCompilation{}, err
 	}
-	return checkerCompilation{checker: checker, compile: compileResult}, nil
+
+	// Identical source shares an artifact, but each request owns its failure attribution.
+	compileFailure, runFailure := p.kind.failures()
+	if out.Artifact == nil {
+		return checkerCompilation{status: compileFailure, log: out.Log}, nil
+	}
+	return checkerCompilation{
+		status: model.JudgeStatusOK,
+		log:    out.Log,
+		checker: &compiledChecker{
+			executor:       p.compiler.executor,
+			artifact:       *out.Artifact,
+			failureVerdict: runFailure,
+		},
+	}, nil
 }
 
 func (c *checkerEngine) readSource(choice checkerChoice) ([]byte, error) {
@@ -198,18 +218,14 @@ func (c *compiledChecker) Check(
 		strings.TrimSpace(runOut.ExtraInfo),
 	)
 
-	result := checkerResult{Outcome: checkerFailed, Message: message}
 	switch {
 	case runOut.Verdict == model.VerdictOK && runOut.ExitCode == 0:
-		result.Outcome = checkerAccepted
+		return checkerResult{Verdict: model.VerdictOK, Message: message}, nil
 	case runOut.Verdict == model.VerdictRE && (runOut.ExitCode == 1 || runOut.ExitCode == 2):
-		result.Outcome = checkerRejected
+		return checkerResult{Verdict: model.VerdictWA, Message: cmp.Or(message, "checker reported wrong answer")}, nil
+	default:
+		return checkerResult{Verdict: c.failureVerdict, Message: cmp.Or(message, "checker execution failed")}, nil
 	}
-	return result, nil
-}
-
-func (c checkerChoice) providedByRequest() bool {
-	return c.kind == checkerInline
 }
 
 func resolveChecker(raw, inlineSource string) (checkerChoice, error) {

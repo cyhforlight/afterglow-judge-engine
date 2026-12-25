@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"afterglow-judge-engine/internal/execution"
+	"afterglow-judge-engine/internal/model"
 	"afterglow-judge-engine/internal/resource"
 
 	"github.com/stretchr/testify/assert"
@@ -39,7 +40,7 @@ func prepareCheckerForTest(ctx context.Context, t *testing.T, checkerModule chec
 	require.NoError(t, err)
 	compilation, err := src.Compile(ctx)
 	require.NoError(t, err)
-	require.True(t, compilation.compile.Succeeded, compilation.compile.Log)
+	require.Equal(t, model.JudgeStatusOK, compilation.status, compilation.log)
 	return compilation.checker
 }
 
@@ -140,15 +141,15 @@ func TestChecker_AllBundledCheckers(t *testing.T) {
 			cases := []struct {
 				name         string
 				actualOutput string
-				wantOutcome  checkerOutcome
+				wantVerdict  model.Verdict
 			}{
-				{name: "ok", actualOutput: scenario.acceptedOutput, wantOutcome: checkerAccepted},
-				{name: "fail", actualOutput: scenario.rejectedOutput, wantOutcome: checkerRejected},
+				{name: "ok", actualOutput: scenario.acceptedOutput, wantVerdict: model.VerdictOK},
+				{name: "fail", actualOutput: scenario.rejectedOutput, wantVerdict: model.VerdictWA},
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					result := checkForTest(env.ctx, t, prepared, "", tc.actualOutput, scenario.expectedOutput)
-					assert.Equal(t, tc.wantOutcome, result.Outcome)
+					assert.Equal(t, tc.wantVerdict, result.Verdict)
 				})
 			}
 		})

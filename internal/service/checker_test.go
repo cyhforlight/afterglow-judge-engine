@@ -22,6 +22,7 @@ type checkerExecutorFake struct {
 	compileErr      error
 	compileRequests []execution.CompileRequest
 	runResult       execution.RunResult
+	runErr          error
 }
 
 type gatedCheckerExecutor struct {
@@ -44,7 +45,7 @@ func (e *checkerExecutorFake) Run(
 	_ context.Context,
 	_ execution.RunRequest,
 ) (execution.RunResult, error) {
-	return e.runResult, nil
+	return e.runResult, e.runErr
 }
 
 func (e *gatedCheckerExecutor) Compile(
@@ -74,9 +75,11 @@ func successfulCheckerCompile() execution.CompileResult {
 	}}
 }
 
+const testCheckerSource = "checker source"
+
 func checkerTestFS() fstest.MapFS {
 	return testFileSystem(map[string][]byte{
-		"checkers/default.cpp": []byte("checker source"),
+		"checkers/default.cpp": []byte(testCheckerSource),
 		testlibHeaderKey:       []byte("testlib header"),
 	})
 }
@@ -242,8 +245,8 @@ func TestCheckerPlan_CompileCachesOnlySuccessfulCompilations(t *testing.T) {
 					continue
 				}
 				require.NoError(t, err)
-				assert.Equal(t, tt.wantSucceeded, preparation.compile.Succeeded)
-				assert.Equal(t, tt.wantLog, preparation.compile.Log)
+				assert.Equal(t, tt.wantSucceeded, preparation.compileResult().Succeeded)
+				assert.Equal(t, tt.wantLog, preparation.log)
 				if tt.wantSucceeded {
 					assert.NotNil(t, preparation.checker)
 				} else {
@@ -269,8 +272,8 @@ func TestCheckerPlan_CompilePreservesDiagnosticsInCache(t *testing.T) {
 		})
 		preparation, err := plan.Compile(t.Context())
 		require.NoError(t, err)
-		assert.True(t, preparation.compile.Succeeded)
-		assert.Equal(t, warning, preparation.compile.Log)
+		assert.True(t, preparation.compileResult().Succeeded)
+		assert.Equal(t, warning, preparation.log)
 	}
 	assert.Len(t, executor.compileRequests, 1)
 }
@@ -297,9 +300,8 @@ func TestCheckerPlan_CompileWaitsForSharedResultAfterCancellation(t *testing.T) 
 					compileErr:    tt.err,
 				}
 				checkerModule := newUnitChecker(t, executor, nil)
-				choice := checkerChoice{kind: checkerBuiltin, value: defaultCheckerName}
-				firstPlan := sourceChecker(t, checkerModule, choice)
-				secondPlan := sourceChecker(t, checkerModule, choice)
+				firstPlan := sourceChecker(t, checkerModule, checkerChoice{kind: checkerBuiltin, value: defaultCheckerName})
+				secondPlan := sourceChecker(t, checkerModule, checkerChoice{kind: checkerInline, value: testCheckerSource})
 
 				type result struct {
 					compilation checkerCompilation
@@ -334,7 +336,12 @@ func TestCheckerPlan_CompileWaitsForSharedResultAfterCancellation(t *testing.T) 
 				close(release)
 				synctest.Wait()
 				require.NoError(t, compileErr)
-				for _, got := range []result{<-firstResult, <-secondResult} {
+				builtin, inline := <-firstResult, <-secondResult
+				if tt.err == nil && tt.result.Artifact == nil {
+					assert.Equal(t, model.JudgeStatusSystemError, builtin.compilation.status)
+					assert.Equal(t, model.JudgeStatusCheckerCompileError, inline.compilation.status)
+				}
+				for _, got := range []result{builtin, inline} {
 					if tt.err != nil {
 						require.ErrorIs(t, got.err, tt.err)
 						continue
@@ -343,7 +350,7 @@ func TestCheckerPlan_CompileWaitsForSharedResultAfterCancellation(t *testing.T) 
 					assert.Equal(t, model.CompileResult{
 						Succeeded: tt.result.Artifact != nil,
 						Log:       tt.result.Log,
-					}, got.compilation.compile)
+					}, got.compilation.compileResult())
 				}
 				assert.Equal(t, int32(1), executor.compileCount.Load())
 			})
@@ -382,37 +389,44 @@ func TestCompiledChecker_Check(t *testing.T) {
 	tests := []struct {
 		name        string
 		runResult   execution.RunResult
-		wantOutcome checkerOutcome
+		wantVerdict model.Verdict
 		wantMessage string
 	}{
 		{
 			name:        "accepted with stderr message",
 			runResult:   execution.RunResult{Verdict: model.VerdictOK, ExitCode: 0, Stderr: " accepted "},
-			wantOutcome: checkerAccepted,
+			wantVerdict: model.VerdictOK,
 			wantMessage: "accepted",
 		},
 		{
 			name:        "wrong answer exit one",
 			runResult:   execution.RunResult{Verdict: model.VerdictRE, ExitCode: 1, Stdout: "wrong"},
-			wantOutcome: checkerRejected,
+			wantVerdict: model.VerdictWA,
 			wantMessage: "wrong",
 		},
 		{
 			name:        "wrong answer exit two",
 			runResult:   execution.RunResult{Verdict: model.VerdictRE, ExitCode: 2, ExtraInfo: "presentation"},
-			wantOutcome: checkerRejected,
+			wantVerdict: model.VerdictWA,
 			wantMessage: "presentation",
+		},
+		{
+			name:        "silent wrong answer",
+			runResult:   execution.RunResult{Verdict: model.VerdictRE, ExitCode: 1},
+			wantVerdict: model.VerdictWA,
+			wantMessage: "checker reported wrong answer",
 		},
 		{
 			name:        "sandbox timeout",
 			runResult:   execution.RunResult{Verdict: model.VerdictTLE, ExitCode: 0, Stderr: "timed out"},
-			wantOutcome: checkerFailed,
+			wantVerdict: model.VerdictUKE,
 			wantMessage: "timed out",
 		},
 		{
 			name:        "nonzero protocol exit",
 			runResult:   execution.RunResult{Verdict: model.VerdictRE, ExitCode: 3},
-			wantOutcome: checkerFailed,
+			wantVerdict: model.VerdictUKE,
+			wantMessage: "checker execution failed",
 		},
 	}
 
@@ -420,13 +434,14 @@ func TestCompiledChecker_Check(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			executor := &checkerExecutorFake{runResult: tt.runResult}
 			prepared := &compiledChecker{
-				executor: executor,
-				artifact: execution.Artifact{Name: checkerArtifactName, Data: []byte("binary"), Mode: 0o755},
+				failureVerdict: model.VerdictUKE,
+				executor:       executor,
+				artifact:       execution.Artifact{Name: checkerArtifactName, Data: []byte("binary"), Mode: 0o755},
 			}
 
 			result, err := prepared.Check(t.Context(), "input", "actual", "expected")
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantOutcome, result.Outcome)
+			assert.Equal(t, tt.wantVerdict, result.Verdict)
 			assert.Equal(t, tt.wantMessage, result.Message)
 		})
 	}

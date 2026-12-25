@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"afterglow-judge-engine/internal/execution"
-	"afterglow-judge-engine/internal/model"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/singleflight"
@@ -40,25 +39,6 @@ func newCheckerCompiler(executor execution.Executor, testlibHeader []byte) (*che
 		testlibHeader: testlibHeader,
 		cache:         cache,
 	}, nil
-}
-
-func (c *checkerCompiler) prepare(
-	ctx context.Context,
-	source []byte,
-) (preparedChecker, model.CompileResult, error) {
-	compilation, err := c.compile(ctx, source)
-	if err != nil {
-		return nil, model.CompileResult{}, err
-	}
-
-	result := model.CompileResult{
-		Succeeded: compilation.Artifact != nil,
-		Log:       compilation.Log,
-	}
-	if compilation.Artifact == nil {
-		return nil, result, nil
-	}
-	return &compiledChecker{executor: c.executor, artifact: *compilation.Artifact}, result, nil
 }
 
 func (c *checkerCompiler) compile(ctx context.Context, source []byte) (execution.CompileResult, error) {
