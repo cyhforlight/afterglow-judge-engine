@@ -321,17 +321,30 @@ func TestExecutor_ContextCancelWhileWaitingForCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sb := &blockingSandbox{unblock: make(chan struct{})}
 		exec := newTestExecutor(t, sb, 1)
-		go exec.Run(t.Context(), RunRequest{
-			Artifact: Artifact{Name: "program", Mode: 0o755},
-		})
+		go func() {
+			_, err := exec.Run(t.Context(), RunRequest{
+				Artifact: Artifact{Name: "program", Mode: 0o755},
+			})
+			assert.NoError(t, err)
+		}()
+		synctest.Wait()
+		defer close(sb.unblock)
+		require.Equal(t, int32(1), sb.concurrent.Load())
+
+		const code = "int main() {}"
+		source := strings.NewReader(code)
+		ctx, cancel := context.WithCancel(t.Context())
+		var err error
+		go func() {
+			_, err = exec.Compile(ctx, CompileRequest{
+				Files: []File{{Name: "main.c", Content: source}},
+			})
+		}()
+		synctest.Wait()
+		cancel()
 		synctest.Wait()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		_, err := exec.Compile(ctx, CompileRequest{})
 		require.ErrorIs(t, err, context.Canceled)
-
-		close(sb.unblock)
+		assert.Equal(t, len(code), source.Len())
 	})
 }
