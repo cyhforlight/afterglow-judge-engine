@@ -60,8 +60,7 @@ type compileConfig struct {
 	SourceFile   string
 	ArtifactName string
 	BuildCommand []string
-	TimeoutMs    int
-	MemoryMB     int
+	Limits       execution.Limits
 }
 
 type runConfig struct {
@@ -99,12 +98,7 @@ func (l *resolvedLanguage) Compile(
 		ImageRef:     config.ImageRef,
 		Command:      config.BuildCommand,
 		ArtifactName: config.ArtifactName,
-		Limits: execution.Limits{
-			CPUTimeMs:   config.TimeoutMs,
-			WallTimeMs:  config.TimeoutMs * execution.WallTimeMultiplier,
-			MemoryMB:    config.MemoryMB,
-			OutputBytes: execution.DefaultCompileOutputLimitBytes,
-		},
+		Limits:       config.Limits,
 	})
 	if err != nil {
 		return nil, model.CompileResult{}, err
@@ -131,19 +125,13 @@ func (p *compiledLanguageProgram) Run(
 	timeLimit uint32,
 	memoryLimit uint32,
 ) (execution.RunResult, error) {
-	timeLimitMs := int(timeLimit)
 	memoryLimitMB := int(memoryLimit)
 	runOut, err := p.executor.Run(ctx, execution.RunRequest{
 		Artifact: p.artifact,
 		ImageRef: p.profile.ImageRef,
 		Command:  p.profile.RuntimeCommand("./"+p.artifact.Name, memoryLimitMB),
 		Stdin:    strings.NewReader(input),
-		Limits: execution.Limits{
-			CPUTimeMs:   timeLimitMs,
-			WallTimeMs:  timeLimitMs * execution.WallTimeMultiplier,
-			MemoryMB:    sandboxMemoryLimitMB(p.language, memoryLimitMB),
-			OutputBytes: execution.DefaultRunOutputLimitBytes,
-		},
+		Limits:   execution.RunLimits(int(timeLimit), sandboxMemoryLimitMB(p.language, memoryLimitMB)),
 	})
 	if err != nil {
 		return execution.RunResult{}, err
@@ -177,8 +165,7 @@ func cProfile() languageProfile {
 				"gcc", "-O2", "-pipe", "-static", "-s",
 				"-o", "program", "main.c", "-lm",
 			},
-			TimeoutMs: 30000,
-			MemoryMB:  512,
+			Limits: execution.CompileLimits(30_000, 512),
 		},
 		Run: runConfig{
 			ImageRef:       imageDebian12,
@@ -197,8 +184,7 @@ func cppProfile() languageProfile {
 				"g++", "-std=c++20", "-O2", "-pipe", "-static", "-s",
 				"-o", "program", "main.cpp", "-lm",
 			},
-			TimeoutMs: 30000,
-			MemoryMB:  512,
+			Limits: execution.CompileLimits(30_000, 512),
 		},
 		Run: runConfig{
 			ImageRef:       imageDebian12,
@@ -219,8 +205,7 @@ func javaProfile() languageProfile {
 					"javac -encoding UTF-8 -d classes Main.java && " +
 					"jar --create --file solution.jar --main-class Main -C classes .",
 			},
-			TimeoutMs: 30000,
-			MemoryMB:  512,
+			Limits: execution.CompileLimits(30_000, 512),
 		},
 		Run: runConfig{
 			ImageRef: imageJRE21,
@@ -248,8 +233,7 @@ func pythonProfile() languageProfile {
 				"sh", "-c",
 				"python3 -c 'import py_compile; py_compile.compile(\"solution.py\", cfile=\"solution.pyc\", doraise=True)' || exit 1",
 			},
-			TimeoutMs: 10000,
-			MemoryMB:  256,
+			Limits: execution.CompileLimits(10_000, 256),
 		},
 		Run: runConfig{
 			ImageRef:       imagePy311,

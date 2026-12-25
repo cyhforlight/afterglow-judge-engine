@@ -30,6 +30,15 @@ func newTestExecutor(t testing.TB, sb sandboxExecutor, maxConcurrent int) Execut
 	return exec
 }
 
+func TestExecutionLimits(t *testing.T) {
+	assert.Equal(t, Limits{
+		CPUTimeMs: 30_000, WallTimeMs: 90_000, MemoryMB: 512, OutputBytes: 1 << 20,
+	}, CompileLimits(30_000, 512))
+	assert.Equal(t, Limits{
+		CPUTimeMs: 750, WallTimeMs: 2250, MemoryMB: 128, OutputBytes: 16 << 20,
+	}, RunLimits(750, 128))
+}
+
 func TestExecutor_MissingArtifactReturnsError(t *testing.T) {
 	exec := newTestExecutor(t, &fakeSandbox{
 		executeFunc: func(_ sandbox.ExecuteRequest) (sandbox.ExecuteResult, error) {

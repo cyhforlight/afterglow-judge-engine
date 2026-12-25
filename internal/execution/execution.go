@@ -32,6 +32,25 @@ type File struct {
 // Limits defines resource constraints for a compilation or run.
 type Limits = sandbox.ResourceLimits
 
+// CompileLimits allows up to 1 MiB of compiler diagnostics.
+func CompileLimits(cpuTimeMs, memoryMB int) Limits {
+	return newLimits(cpuTimeMs, memoryMB, 1<<20)
+}
+
+// RunLimits allows up to 16 MiB of combined stdout and stderr.
+func RunLimits(cpuTimeMs, memoryMB int) Limits {
+	return newLimits(cpuTimeMs, memoryMB, 16<<20)
+}
+
+func newLimits(cpuTimeMs, memoryMB int, outputBytes int64) Limits {
+	return Limits{
+		CPUTimeMs:   cpuTimeMs,
+		WallTimeMs:  3 * cpuTimeMs, // Bound blocked or sleeping processes even when CPU time stops advancing.
+		MemoryMB:    memoryMB,
+		OutputBytes: outputBytes,
+	}
+}
+
 // CompileRequest describes one isolated compilation.
 type CompileRequest struct {
 	Files        []File
@@ -70,21 +89,8 @@ type RunResult struct {
 	ExtraInfo string
 }
 
-// Default execution policy values shared by compile and run primitives.
-const (
-	// WallTimeMultiplier turns a CPU time limit into a task-lifetime deadline.
-	// Wall time stops tasks whose CPU time does not advance, such as blocked or sleeping programs.
-	WallTimeMultiplier = 3
-
-	// DefaultRunOutputLimitBytes caps user program and checker output.
-	DefaultRunOutputLimitBytes = 16 * 1024 * 1024 // 16MB
-
-	// DefaultCompileOutputLimitBytes caps compiler diagnostics.
-	DefaultCompileOutputLimitBytes = 1 * 1024 * 1024 // 1MB
-
-	// maxCompileArtifactBytes caps a compiled file before it enters host memory.
-	maxCompileArtifactBytes = 64 * 1024 * 1024 // 64MiB
-)
+// maxCompileArtifactBytes caps a compiled file before it enters host memory.
+const maxCompileArtifactBytes = 64 << 20
 
 // Executor compiles and runs programs with shared container capacity.
 type Executor interface {

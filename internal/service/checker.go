@@ -186,7 +186,7 @@ func (c *compiledChecker) Check(
 			checkerOutputFileName,
 			checkerAnswerFileName,
 		},
-		Limits: checkerRunLimits(),
+		Limits: execution.RunLimits(checkerCPUTimeLimitMs, checkerMemoryLimitMB),
 	})
 	if err != nil {
 		return checkerResult{}, err
@@ -285,16 +285,6 @@ func checkerCompileProfile() compileConfig {
 			"g++", "-std=c++20", "-O2", "-pipe", "-static", "-s",
 			"-o", checkerArtifactName, "checker.cpp", "-lm",
 		},
-		TimeoutMs: 30000,
-		MemoryMB:  512,
-	}
-}
-
-func checkerRunLimits() execution.Limits {
-	return execution.Limits{
-		CPUTimeMs:   checkerCPUTimeLimitMs,
-		WallTimeMs:  checkerCPUTimeLimitMs * execution.WallTimeMultiplier,
-		MemoryMB:    checkerMemoryLimitMB,
-		OutputBytes: execution.DefaultRunOutputLimitBytes,
+		Limits: execution.CompileLimits(30_000, 512),
 	}
 }

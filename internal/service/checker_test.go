@@ -8,6 +8,7 @@ import (
 	"testing"
 	"testing/fstest"
 	"testing/synctest"
+	"time"
 
 	"afterglow-judge-engine/internal/execution"
 	"afterglow-judge-engine/internal/model"
@@ -313,6 +314,10 @@ func TestCheckerPlan_CompileWaitsForSharedResultAfterCancellation(t *testing.T) 
 				}()
 
 				compileCtx := <-started
+				deadline, ok := compileCtx.Deadline()
+				assert.True(t, ok)
+				assert.Equal(t, 90*time.Second, time.Until(deadline))
+
 				secondResult := make(chan result, 1)
 				go func() {
 					compilation, err := secondPlan.Compile(t.Context())

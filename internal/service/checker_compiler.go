@@ -72,10 +72,10 @@ func (c *checkerCompiler) compile(ctx context.Context, source []byte) (execution
 
 	result, err, _ := c.group.Do(string(key[:]), func() (any, error) {
 		// All callers wait for the shared compilation and its cleanup, even if
-		// their request is cancelled. The compilation has its own time budget.
+		// their request is cancelled. This deadline includes waiting for capacity.
 		compileCtx, cancel := context.WithTimeout(
 			context.WithoutCancel(ctx),
-			time.Duration(c.profile.TimeoutMs*execution.WallTimeMultiplier)*time.Millisecond,
+			time.Duration(c.profile.Limits.WallTimeMs)*time.Millisecond,
 		)
 		defer cancel()
 
@@ -111,12 +111,7 @@ func (c *checkerCompiler) compileUncached(ctx context.Context, source []byte) (e
 		ImageRef:     profile.ImageRef,
 		Command:      profile.BuildCommand,
 		ArtifactName: profile.ArtifactName,
-		Limits: execution.Limits{
-			CPUTimeMs:   profile.TimeoutMs,
-			WallTimeMs:  profile.TimeoutMs * execution.WallTimeMultiplier,
-			MemoryMB:    profile.MemoryMB,
-			OutputBytes: execution.DefaultCompileOutputLimitBytes,
-		},
+		Limits:       profile.Limits,
 	})
 	if err != nil {
 		return execution.CompileResult{}, fmt.Errorf("checker setup failed: %w", err)
