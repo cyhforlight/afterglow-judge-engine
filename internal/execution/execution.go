@@ -107,23 +107,6 @@ type executor struct {
 	sem     *semaphore.Weighted
 }
 
-type task struct {
-	files         []File
-	imageRef      string
-	command       []string
-	mountPath     string
-	readOnlyMount bool
-	stdin         io.Reader
-	limits        Limits
-	enableSeccomp bool
-	artifactName  string
-}
-
-type taskResult struct {
-	RunResult
-	compile CompileResult
-}
-
 // NewExecutor creates a capacity-limited executor backed by a sandbox.
 func NewExecutor(sb sandboxExecutor, maxConcurrent int) (Executor, error) {
 	if maxConcurrent <= 0 {
@@ -137,22 +120,90 @@ func NewExecutor(sb sandboxExecutor, maxConcurrent int) (Executor, error) {
 
 // Compile runs a compiler and collects its single declared artifact on success.
 func (e *executor) Compile(ctx context.Context, req CompileRequest) (CompileResult, error) {
-	result, err := e.execute(ctx, task{
-		files:         req.Files,
-		imageRef:      req.ImageRef,
-		command:       req.Command,
-		mountPath:     "/work",
-		readOnlyMount: false,
-		limits:        req.Limits,
-		enableSeccomp: false,
-		artifactName:  req.ArtifactName,
-	})
-	if err != nil {
-		return CompileResult{}, err
-	}
+	return withWorkspace(ctx, e.sem, req.Files, func(ws *workspace) (CompileResult, error) {
+		out, err := e.execute(ctx, sandbox.ExecuteRequest{
+			ImageRef: req.ImageRef,
+			Command:  req.Command,
+			MountDir: &sandbox.Mount{HostPath: ws.dir(), ContainerPath: "/work"},
+			Limits:   req.Limits,
+		})
+		if err != nil {
+			return CompileResult{}, err
+		}
 
+		var result CompileResult
+		if out.Verdict == model.VerdictOK && out.ExitCode == 0 && req.ArtifactName != "" {
+			result, err = collectArtifact(ws, req.ArtifactName)
+			if err != nil {
+				return CompileResult{}, err
+			}
+		}
+		result.Log = compileLog(out, result.Log)
+		return result, nil
+	})
+}
+
+// Run executes a compiled artifact in a read-only, seccomp-restricted workspace.
+func (e *executor) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	files := make([]File, 1, len(req.Files)+1)
+	files[0] = File{Name: req.Artifact.Name, Content: req.Artifact.Data, Mode: req.Artifact.Mode}
+	files = append(files, req.Files...)
+
+	return withWorkspace(ctx, e.sem, files, func(ws *workspace) (RunResult, error) {
+		return e.execute(ctx, sandbox.ExecuteRequest{
+			ImageRef:      req.ImageRef,
+			Command:       req.Command,
+			MountDir:      &sandbox.Mount{HostPath: ws.dir(), ContainerPath: "/sandbox", ReadOnly: true},
+			Stdin:         req.Stdin,
+			Limits:        req.Limits,
+			EnableSeccomp: true,
+		})
+	})
+}
+
+func withWorkspace[T any](
+	ctx context.Context,
+	sem *semaphore.Weighted,
+	files []File,
+	run func(*workspace) (T, error),
+) (result T, err error) {
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return result, err
+	}
+	defer sem.Release(1)
+
+	ws, err := newWorkspace()
+	if err != nil {
+		return result, fmt.Errorf("create workspace: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, ws.cleanup())
+		if err != nil {
+			var zero T
+			result = zero
+		}
+	}()
+
+	if err := ws.writeFiles(files); err != nil {
+		return result, fmt.Errorf("write execution files: %w", err)
+	}
+	return run(ws)
+}
+
+func (e *executor) execute(ctx context.Context, req sandbox.ExecuteRequest) (RunResult, error) {
+	out, err := e.sandbox.Execute(ctx, req)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("sandbox execute: %w", err)
+	}
+	if out.Verdict == sandbox.VerdictUnknown {
+		return RunResult{}, errors.New("sandbox execute returned unknown verdict")
+	}
+	return sandboxResultToRunResult(out), nil
+}
+
+func compileLog(result RunResult, artifactLog string) string {
 	diagnostics := make([]string, 0, 3)
-	for _, message := range []string{result.Stdout, result.Stderr, result.compile.Log} {
+	for _, message := range []string{result.Stdout, result.Stderr, artifactLog} {
 		if message != "" {
 			diagnostics = append(diagnostics, message)
 		}
@@ -165,82 +216,7 @@ func (e *executor) Compile(ctx context.Context, req CompileRequest) (CompileResu
 	if result.Verdict == model.VerdictRE && strings.TrimSpace(log) == "" {
 		log = fmt.Sprintf("compiler exited with code %d", result.ExitCode)
 	}
-
-	return CompileResult{Log: log, Artifact: result.compile.Artifact}, nil
-}
-
-// Run executes a compiled artifact in a read-only, seccomp-restricted workspace.
-func (e *executor) Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	files := make([]File, 1, len(req.Files)+1)
-	files[0] = File{Name: req.Artifact.Name, Content: req.Artifact.Data, Mode: req.Artifact.Mode}
-	files = append(files, req.Files...)
-
-	result, err := e.execute(ctx, task{
-		files:         files,
-		imageRef:      req.ImageRef,
-		command:       req.Command,
-		mountPath:     "/sandbox",
-		readOnlyMount: true,
-		stdin:         req.Stdin,
-		limits:        req.Limits,
-		enableSeccomp: true,
-	})
-	if err != nil {
-		return RunResult{}, err
-	}
-	return result.RunResult, nil
-}
-
-func (e *executor) execute(ctx context.Context, t task) (result taskResult, err error) {
-	if err := e.sem.Acquire(ctx, 1); err != nil {
-		return taskResult{}, err
-	}
-	defer e.sem.Release(1)
-
-	ws, err := newWorkspace()
-	if err != nil {
-		return taskResult{}, fmt.Errorf("create workspace: %w", err)
-	}
-	defer func() {
-		err = errors.Join(err, ws.cleanup())
-	}()
-
-	if err := ws.writeFiles(t.files); err != nil {
-		return taskResult{}, fmt.Errorf("write execution files: %w", err)
-	}
-
-	sandboxReq := sandbox.ExecuteRequest{
-		ImageRef: t.imageRef,
-		Command:  t.command,
-		MountDir: &sandbox.Mount{
-			HostPath:      ws.dir(),
-			ContainerPath: t.mountPath,
-			ReadOnly:      t.readOnlyMount,
-		},
-		Stdin:         t.stdin,
-		Limits:        t.limits,
-		EnableSeccomp: t.enableSeccomp,
-	}
-
-	sandboxResult, err := e.sandbox.Execute(ctx, sandboxReq)
-	if err != nil {
-		return taskResult{}, fmt.Errorf("sandbox execute: %w", err)
-	}
-	if sandboxResult.Verdict == sandbox.VerdictUnknown {
-		return taskResult{}, errors.New("sandbox execute returned unknown verdict")
-	}
-
-	result = taskResult{RunResult: sandboxResultToRunResult(sandboxResult)}
-
-	if t.artifactName == "" || result.ExitCode != 0 || result.Verdict != model.VerdictOK {
-		return result, nil
-	}
-
-	result.compile, err = collectArtifact(ws, t.artifactName)
-	if err != nil {
-		return taskResult{}, err
-	}
-	return result, nil
+	return log
 }
 
 // sandboxResultToRunResult translates the sandbox-internal verdict enum to the

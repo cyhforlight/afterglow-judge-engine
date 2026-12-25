@@ -208,18 +208,32 @@ func TestExecutor_RejectsArtifactSymlinkEscape(t *testing.T) {
 	assert.Nil(t, result.Artifact)
 }
 
-func TestExecutor_RunUsesReadOnlyWorkspace(t *testing.T) {
-	exec := newTestExecutor(t, &fakeSandbox{
-		executeFunc: func(req sandbox.ExecuteRequest) (sandbox.ExecuteResult, error) {
-			require.NotNil(t, req.MountDir)
-			assert.True(t, req.MountDir.ReadOnly)
-			return sandbox.ExecuteResult{ExitCode: 1, Verdict: sandbox.VerdictRE}, nil
-		},
-	}, 1)
+func TestExecutor_CompileAndRunIsolation(t *testing.T) {
+	sb := &fakeSandbox{}
+	exec := newTestExecutor(t, sb, 1)
+	sb.executeFunc = func(req sandbox.ExecuteRequest) (sandbox.ExecuteResult, error) {
+		require.NotNil(t, req.MountDir)
+		assert.Equal(t, "/work", req.MountDir.ContainerPath)
+		assert.False(t, req.MountDir.ReadOnly)
+		assert.False(t, req.EnableSeccomp)
+		require.NoError(t, os.WriteFile(filepath.Join(req.MountDir.HostPath, "program"), []byte("binary"), 0o755))
+		return sandbox.ExecuteResult{Verdict: sandbox.VerdictOK}, nil
+	}
+	compiled, err := exec.Compile(t.Context(), CompileRequest{ArtifactName: "program"})
+	require.NoError(t, err)
+	require.NotNil(t, compiled.Artifact)
 
-	_, err := exec.Run(t.Context(), RunRequest{
-		Artifact: Artifact{Name: "program", Mode: 0o755},
-	})
+	sb.executeFunc = func(req sandbox.ExecuteRequest) (sandbox.ExecuteResult, error) {
+		require.NotNil(t, req.MountDir)
+		assert.Equal(t, "/sandbox", req.MountDir.ContainerPath)
+		assert.True(t, req.MountDir.ReadOnly)
+		assert.True(t, req.EnableSeccomp)
+		data, err := os.ReadFile(filepath.Join(req.MountDir.HostPath, "program"))
+		require.NoError(t, err)
+		assert.Equal(t, "binary", string(data))
+		return sandbox.ExecuteResult{Verdict: sandbox.VerdictOK}, nil
+	}
+	_, err = exec.Run(t.Context(), RunRequest{Artifact: *compiled.Artifact})
 	require.NoError(t, err)
 }
 
