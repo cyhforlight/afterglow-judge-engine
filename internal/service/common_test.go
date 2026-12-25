@@ -18,7 +18,6 @@ import (
 type serviceIntegrationEnv struct {
 	ctx      context.Context
 	executor execution.Executor
-	language language
 }
 
 var sharedTestExecutor = sync.OnceValues(func() (execution.Executor, error) {
@@ -62,11 +61,9 @@ func newExecutorForTest(t *testing.T) execution.Executor {
 func newServiceIntegrationEnv(t *testing.T, timeout time.Duration) serviceIntegrationEnv {
 	t.Helper()
 
-	executor := newExecutorForTest(t)
 	return serviceIntegrationEnv{
 		ctx:      newIntegrationContext(t, timeout),
-		executor: executor,
-		language: newLanguage(executor),
+		executor: newExecutorForTest(t),
 	}
 }
 
@@ -75,12 +72,12 @@ func compileProgram(
 	env serviceIntegrationEnv,
 	lang model.Language,
 	sourceCode string,
-) (compiledProgram, model.CompileResult) {
+) (*compiledProgram, model.CompileResult) {
 	t.Helper()
 
-	languageCompiler, err := env.language.Resolve(lang)
+	compiler, err := resolveLanguage(lang, env.executor)
 	require.NoError(t, err)
-	program, result, err := languageCompiler.Compile(env.ctx, sourceCode)
+	program, result, err := compiler.Compile(env.ctx, sourceCode)
 	require.NoError(t, err)
 	return program, result
 }

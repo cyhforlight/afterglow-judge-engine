@@ -7,9 +7,10 @@ import (
 	"afterglow-judge-engine/internal/model"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestNormalizeLanguageRunResult(t *testing.T) {
+func TestJudgeEngine_LanguageSpecificRuntimeErrors(t *testing.T) {
 	tests := []struct {
 		name        string
 		language    model.Language
@@ -38,11 +39,15 @@ func TestNormalizeLanguageRunResult(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := normalizeLanguageRunResult(tt.language, execution.RunResult{
-				Verdict: model.VerdictRE,
-				Stderr:  tt.stderr,
-			})
-			assert.Equal(t, tt.wantVerdict, result.Verdict)
+			executor := newProgramExecutorFake()
+			executor.runResult = execution.RunResult{Verdict: model.VerdictRE, Stderr: tt.stderr}
+			req := baseJudgeRequest()
+			req.Language = tt.language
+
+			result := judgeSuccessfully(t, newTestJudgeEngine(executor, nil), req)
+
+			require.Len(t, result.Cases, 1)
+			assert.Equal(t, tt.wantVerdict, result.Cases[0].Verdict)
 		})
 	}
 }

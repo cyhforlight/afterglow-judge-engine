@@ -19,7 +19,7 @@ const maxTestCases = 64
 
 // JudgeEngine handles full judge orchestration.
 type JudgeEngine struct {
-	language       language
+	executor       execution.Executor
 	checker        checker
 	externalFS     fs.FS
 	concurrencySem *semaphore.Weighted
@@ -30,7 +30,7 @@ type judgePlan struct {
 	timeLimit   uint32
 	memoryLimit uint32
 	cases       []caseData
-	compiler    languageCompiler
+	compiler    *resolvedLanguage
 	checker     checkerSource
 }
 
@@ -55,17 +55,17 @@ func NewJudgeEngine(
 		return nil, fmt.Errorf("initialize checker: %w", err)
 	}
 
-	return newJudgeEngine(newLanguage(executor), checkerModule, externalFS, maxConcurrent), nil
+	return newJudgeEngine(executor, checkerModule, externalFS, maxConcurrent), nil
 }
 
 func newJudgeEngine(
-	languageModule language,
+	executor execution.Executor,
 	checkerModule checker,
 	externalFS fs.FS,
 	maxConcurrent int,
 ) *JudgeEngine {
 	return &JudgeEngine{
-		language:       languageModule,
+		executor:       executor,
 		checker:        checkerModule,
 		externalFS:     externalFS,
 		concurrencySem: semaphore.NewWeighted(int64(maxConcurrent)),
@@ -127,7 +127,7 @@ func (s *JudgeEngine) Judge(ctx context.Context, req model.JudgeRequest) (model.
 		return model.JudgeResult{}, err
 	}
 
-	compiler, err := s.language.Resolve(req.Language)
+	compiler, err := resolveLanguage(req.Language, s.executor)
 	if err != nil {
 		return model.JudgeResult{}, err
 	}
@@ -150,7 +150,7 @@ func (s *JudgeEngine) Judge(ctx context.Context, req model.JudgeRequest) (model.
 
 func (s *JudgeEngine) materialize(
 	req model.JudgeRequest,
-	compiler languageCompiler,
+	compiler *resolvedLanguage,
 	choice checkerChoice,
 ) (judgePlan, error) {
 	src, err := s.checker.Source(choice)
@@ -256,7 +256,7 @@ func executeJudgePlan(ctx context.Context, plan judgePlan) model.JudgeResult {
 
 // caseRunner holds the shared state for running all test cases in one judge session.
 type caseRunner struct {
-	program   compiledProgram
+	program   *compiledProgram
 	checker   preparedChecker
 	timeLimit uint32
 	memLimit  uint32

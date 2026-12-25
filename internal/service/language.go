@@ -21,29 +21,13 @@ const (
 	imagePy311    = "docker.io/library/python:3.11-slim-bookworm"
 )
 
-type language interface {
-	Resolve(model.Language) (languageCompiler, error)
-}
-
-type languageCompiler interface {
-	Compile(context.Context, string) (compiledProgram, model.CompileResult, error)
-}
-
-type compiledProgram interface {
-	Run(context.Context, string, uint32, uint32) (execution.RunResult, error)
-}
-
-type languageEngine struct {
-	executor execution.Executor
-}
-
 type resolvedLanguage struct {
 	language model.Language
 	profile  languageProfile
 	executor execution.Executor
 }
 
-type compiledLanguageProgram struct {
+type compiledProgram struct {
 	language model.Language
 	profile  runConfig
 	artifact execution.Artifact
@@ -68,26 +52,27 @@ type runConfig struct {
 	RuntimeCommand func(artifactPath string, memoryMB int) []string
 }
 
-func newLanguage(executor execution.Executor) language {
-	return &languageEngine{executor: executor}
-}
-
-func (l *languageEngine) Resolve(lang model.Language) (languageCompiler, error) {
-	profile, err := profileForLanguage(lang)
-	if err != nil {
-		return nil, err
+func resolveLanguage(lang model.Language, executor execution.Executor) (*resolvedLanguage, error) {
+	var profile languageProfile
+	switch lang {
+	case model.LanguageC:
+		profile = cProfile()
+	case model.LanguageCPP:
+		profile = cppProfile()
+	case model.LanguageJava:
+		profile = javaProfile()
+	case model.LanguagePython:
+		profile = pythonProfile()
+	default:
+		return nil, fmt.Errorf("unsupported language: %v", lang)
 	}
-	return &resolvedLanguage{
-		language: lang,
-		profile:  profile,
-		executor: l.executor,
-	}, nil
+	return &resolvedLanguage{language: lang, profile: profile, executor: executor}, nil
 }
 
 func (l *resolvedLanguage) Compile(
 	ctx context.Context,
 	sourceCode string,
-) (compiledProgram, model.CompileResult, error) {
+) (*compiledProgram, model.CompileResult, error) {
 	config := l.profile.Compile
 	compileOut, err := l.executor.Compile(ctx, execution.CompileRequest{
 		Files: []execution.File{{
@@ -111,7 +96,7 @@ func (l *resolvedLanguage) Compile(
 		return nil, compileResult, nil
 	}
 
-	return &compiledLanguageProgram{
+	return &compiledProgram{
 		language: l.language,
 		profile:  l.profile.Run,
 		artifact: *compileOut.Artifact,
@@ -119,7 +104,7 @@ func (l *resolvedLanguage) Compile(
 	}, compileResult, nil
 }
 
-func (p *compiledLanguageProgram) Run(
+func (p *compiledProgram) Run(
 	ctx context.Context,
 	input string,
 	timeLimit uint32,
@@ -138,21 +123,6 @@ func (p *compiledLanguageProgram) Run(
 	}
 
 	return normalizeLanguageRunResult(p.language, runOut), nil
-}
-
-func profileForLanguage(lang model.Language) (languageProfile, error) {
-	switch lang {
-	case model.LanguageC:
-		return cProfile(), nil
-	case model.LanguageCPP:
-		return cppProfile(), nil
-	case model.LanguageJava:
-		return javaProfile(), nil
-	case model.LanguagePython:
-		return pythonProfile(), nil
-	default:
-		return languageProfile{}, fmt.Errorf("unsupported language: %v", lang)
-	}
 }
 
 func cProfile() languageProfile {

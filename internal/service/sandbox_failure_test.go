@@ -14,7 +14,7 @@ import (
 func runUserProgram(
 	t *testing.T,
 	env serviceIntegrationEnv,
-	program compiledProgram,
+	program *compiledProgram,
 	input string,
 	timeLimit, memoryLimit uint32,
 ) execution.RunResult {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"sync"
 	"sync/atomic"
@@ -16,63 +17,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type fakeLanguage struct {
-	compiler *fakeLanguageCompiler
-}
+type programExecutorFake struct {
+	compileCalls  atomic.Int32
+	compileResult execution.CompileResult
+	compileErr    error
 
-func newFakeLanguage() *fakeLanguage {
-	return newFakeLanguageWithProgram(&fakeCompiledProgram{
-		runResult: userOKRunResult(""),
-	})
-}
-
-func newFakeLanguageWithProgram(program compiledProgram) *fakeLanguage {
-	return &fakeLanguage{compiler: &fakeLanguageCompiler{
-		program: program,
-		result:  model.CompileResult{Succeeded: true},
-	}}
-}
-
-func (l *fakeLanguage) Resolve(model.Language) (languageCompiler, error) {
-	return l.compiler, nil
-}
-
-type fakeLanguageCompiler struct {
-	program      compiledProgram
-	result       model.CompileResult
-	err          error
-	compileCalls atomic.Int32
-}
-
-func (c *fakeLanguageCompiler) Compile(
-	_ context.Context,
-	_ string,
-) (compiledProgram, model.CompileResult, error) {
-	c.compileCalls.Add(1)
-	return c.program, c.result, c.err
-}
-
-type fakeCompiledProgram struct {
-	mu        sync.Mutex
 	runResult execution.RunResult
 	runErr    error
 	results   map[string]execution.RunResult
-	inputs    []string
 }
 
-func (p *fakeCompiledProgram) Run(
-	_ context.Context,
-	input string,
-	_, _ uint32,
-) (execution.RunResult, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func newProgramExecutorFake() *programExecutorFake {
+	return &programExecutorFake{
+		compileResult: execution.CompileResult{Artifact: &execution.Artifact{Name: "program"}},
+		runResult:     userOKRunResult(""),
+	}
+}
 
-	p.inputs = append(p.inputs, input)
-	if result, ok := p.results[input]; ok {
+func (e *programExecutorFake) Compile(context.Context, execution.CompileRequest) (execution.CompileResult, error) {
+	e.compileCalls.Add(1)
+	return e.compileResult, e.compileErr
+}
+
+func (e *programExecutorFake) Run(_ context.Context, req execution.RunRequest) (execution.RunResult, error) {
+	input, err := io.ReadAll(req.Stdin)
+	if err != nil {
+		return execution.RunResult{}, err
+	}
+
+	if result, ok := e.results[string(input)]; ok {
 		return result, nil
 	}
-	return p.runResult, p.runErr
+	return e.runResult, e.runErr
 }
 
 type fakeChecker struct {
@@ -137,27 +113,22 @@ func userOKRunResult(stdout string) execution.RunResult {
 	return execution.RunResult{ExitCode: 0, Stdout: stdout, Verdict: model.VerdictOK}
 }
 
-func newTestJudgeEngine(languageModule language, checkerModule checker) *JudgeEngine {
-	return newTestJudgeEngineWithExternalResources(languageModule, checkerModule, nil)
+func newTestJudgeEngine(executor execution.Executor, checkerModule checker) *JudgeEngine {
+	return newTestJudgeEngineWithExternalResources(executor, checkerModule, nil)
 }
 
 func newTestJudgeEngineWithExternalResources(
-	languageModule language,
+	executor execution.Executor,
 	checkerModule checker,
 	externalFS fs.FS,
 ) *JudgeEngine {
-	if languageModule == nil {
-		languageModule = newFakeLanguage()
+	if executor == nil {
+		executor = newProgramExecutorFake()
 	}
 	if checkerModule == nil {
 		checkerModule = &fakeChecker{}
 	}
-	return newJudgeEngine(
-		languageModule,
-		checkerModule,
-		externalFS,
-		10,
-	)
+	return newJudgeEngine(executor, checkerModule, externalFS, 10)
 }
 
 func baseJudgeRequest(testCases ...model.JudgeTestCase) model.JudgeRequest {
@@ -182,10 +153,8 @@ func judgeSuccessfully(t *testing.T, engine *JudgeEngine, req model.JudgeRequest
 }
 
 func TestJudgeEngine_CompileError(t *testing.T) {
-	languageModule := newFakeLanguage()
-	languageModule.compiler.program = nil
-	languageModule.compiler.result = model.CompileResult{Succeeded: false, Log: "compile failed"}
-	engine := newTestJudgeEngine(languageModule, nil)
+	executor := &programExecutorFake{compileResult: execution.CompileResult{Log: "compile failed"}}
+	engine := newTestJudgeEngine(executor, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest())
 
@@ -197,9 +166,8 @@ func TestJudgeEngine_CompileError(t *testing.T) {
 }
 
 func TestJudgeEngine_CompilerInfraError(t *testing.T) {
-	languageModule := newFakeLanguage()
-	languageModule.compiler.err = errors.New("boom")
-	engine := newTestJudgeEngine(languageModule, nil)
+	executor := &programExecutorFake{compileErr: errors.New("boom")}
+	engine := newTestJudgeEngine(executor, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest())
 
@@ -209,19 +177,20 @@ func TestJudgeEngine_CompilerInfraError(t *testing.T) {
 }
 
 func TestJudgeEngine_MultipleTestCases_MixedResults(t *testing.T) {
-	program := &fakeCompiledProgram{results: map[string]execution.RunResult{
+	executor := newProgramExecutorFake()
+	executor.results = map[string]execution.RunResult{
 		"1\n": userOKRunResult("2\n"),
 		"2\n": userOKRunResult("4\n"),
 		"3\n": {Verdict: model.VerdictTLE, ExitCode: 124},
 		"4\n": userOKRunResult("8\n"),
-	}}
+	}
 	checkerModule := &fakeChecker{}
 	checkerModule.prepared.results = map[string]checkerResult{
 		"2\n": {Verdict: model.VerdictOK},
 		"4\n": {Verdict: model.VerdictUKE, Message: "checker timed out"},
 		"8\n": {Verdict: model.VerdictWA, Message: "4th lines differ"},
 	}
-	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
+	engine := newTestJudgeEngine(executor, checkerModule)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(
 		model.JudgeTestCase{InputText: "1\n", ExpectedOutput: "2\n"},
@@ -333,13 +302,9 @@ func TestJudgeEngine_SharedCheckerArtifactPreservesFailureAttribution(t *testing
 }
 
 func TestJudgeEngine_TestDataMaterializeFailureRejectsBeforeCompile(t *testing.T) {
-	languageModule := newFakeLanguage()
+	executor := newProgramExecutorFake()
 	externalFS := testFileSystem(map[string][]byte{"test.in": []byte("input")})
-	engine := newTestJudgeEngineWithExternalResources(
-		languageModule,
-		nil,
-		externalFS,
-	)
+	engine := newTestJudgeEngineWithExternalResources(executor, nil, externalFS)
 
 	result, err := engine.Judge(t.Context(), baseJudgeRequest(
 		model.JudgeTestCase{ExpectedOutput: "output"},
@@ -348,7 +313,7 @@ func TestJudgeEngine_TestDataMaterializeFailureRejectsBeforeCompile(t *testing.T
 
 	require.ErrorContains(t, err, `testcases[1]: expectedOutputFile "test.out" is not available`)
 	assert.Zero(t, result)
-	assert.Zero(t, languageModule.compiler.compileCalls.Load())
+	assert.Zero(t, executor.compileCalls.Load())
 }
 
 func TestJudgeEngine_RejectsUnmaterializableRequest(t *testing.T) {
@@ -377,9 +342,8 @@ func TestJudgeEngine_RejectsUnmaterializableRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkerModule := &fakeChecker{}
-			checkerModule.materializeErr = tt.materializeErr
-			engine := newTestJudgeEngineWithExternalResources(newFakeLanguage(), checkerModule, tt.externalFS)
+			checkerModule := &fakeChecker{materializeErr: tt.materializeErr}
+			engine := newTestJudgeEngineWithExternalResources(nil, checkerModule, tt.externalFS)
 
 			result, err := engine.Judge(t.Context(), tt.req)
 			require.Error(t, err)
@@ -422,7 +386,7 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := baseJudgeRequest()
 			tt.mutate(&req)
-			engine := newTestJudgeEngine(newLanguage(nil), nil)
+			engine := newTestJudgeEngine(nil, nil)
 
 			result, err := engine.Judge(t.Context(), req)
 			assert.Zero(t, result)
@@ -432,9 +396,10 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 }
 
 func TestJudgeEngine_UserRuntimeErrorSkipsChecker(t *testing.T) {
-	program := &fakeCompiledProgram{runResult: execution.RunResult{Verdict: model.VerdictTLE, ExitCode: 124}}
+	executor := newProgramExecutorFake()
+	executor.runResult = execution.RunResult{Verdict: model.VerdictTLE, ExitCode: 124}
 	checkerModule := &fakeChecker{}
-	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
+	engine := newTestJudgeEngine(executor, checkerModule)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
 
@@ -444,9 +409,10 @@ func TestJudgeEngine_UserRuntimeErrorSkipsChecker(t *testing.T) {
 }
 
 func TestJudgeEngine_UserRunInfrastructureErrorMarksCaseUnknown(t *testing.T) {
-	program := &fakeCompiledProgram{runErr: errors.New("sandbox unavailable")}
+	executor := newProgramExecutorFake()
+	executor.runErr = errors.New("sandbox unavailable")
 	checkerModule := &fakeChecker{}
-	engine := newTestJudgeEngine(newFakeLanguageWithProgram(program), checkerModule)
+	engine := newTestJudgeEngine(executor, checkerModule)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
 
@@ -485,12 +451,9 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 		"test.out": []byte("expected output"),
 	})
 	checkerModule := &fakeChecker{}
-	program := &fakeCompiledProgram{runResult: userOKRunResult("expected output")}
-	engine := newTestJudgeEngineWithExternalResources(
-		newFakeLanguageWithProgram(program),
-		checkerModule,
-		fakeResources,
-	)
+	executor := newProgramExecutorFake()
+	executor.results = map[string]execution.RunResult{"input data": userOKRunResult("expected output")}
+	engine := newTestJudgeEngineWithExternalResources(executor, checkerModule, fakeResources)
 	req := baseJudgeRequest(model.JudgeTestCase{
 		InputFile:          "test.in",
 		ExpectedOutputFile: "test.out",
@@ -499,7 +462,6 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 	result := judgeSuccessfully(t, engine, req)
 
 	assert.Equal(t, model.JudgeStatusOK, result.Status)
-	assert.Equal(t, []string{"input data"}, program.inputs)
 	assert.Equal(t, []checkerCall{{
 		input:          "input data",
 		actualOutput:   "expected output",

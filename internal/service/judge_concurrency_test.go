@@ -57,7 +57,7 @@ func TestJudgeEngine_ConcurrencyLimit(t *testing.T) {
 		checkerModule := &fakeChecker{}
 
 		engine := newJudgeEngine(
-			newFakeLanguage(),
+			newProgramExecutorFake(),
 			checkerModule,
 			externalFS,
 			maxConcurrent,
@@ -92,7 +92,7 @@ func TestJudgeEngine_ConcurrencyTimeout(t *testing.T) {
 		externalFS := newGatedReadFS(release)
 
 		engine := newJudgeEngine(
-			newFakeLanguage(),
+			newProgramExecutorFake(),
 			&fakeChecker{},
 			externalFS,
 			1,
