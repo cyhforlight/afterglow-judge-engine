@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"sync/atomic"
 	"testing"
@@ -379,10 +380,12 @@ func TestCheckerPlan_CompileUsesCapturedSource(t *testing.T) {
 	_, err = updatedPlan.Compile(t.Context())
 	require.NoError(t, err)
 	require.Len(t, executor.compileRequests, 2)
-	require.NotEmpty(t, executor.compileRequests[0].Files)
-	require.NotEmpty(t, executor.compileRequests[1].Files)
-	assert.Equal(t, originalSource, string(executor.compileRequests[0].Files[0].Content))
-	assert.Equal(t, updatedSource, string(executor.compileRequests[1].Files[0].Content))
+	for i, want := range []string{originalSource, updatedSource} {
+		require.NotEmpty(t, executor.compileRequests[i].Files)
+		content, err := io.ReadAll(executor.compileRequests[i].Files[0].Content)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(content))
+	}
 }
 
 func TestCompiledChecker_Check(t *testing.T) {

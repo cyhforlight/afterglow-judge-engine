@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 
 	"afterglow-judge-engine/internal/sandbox"
@@ -208,6 +210,22 @@ func TestExecutor_RejectsArtifactSymlinkEscape(t *testing.T) {
 	assert.Nil(t, result.Artifact)
 }
 
+func TestExecutor_RejectsIncompleteInputBeforeSandbox(t *testing.T) {
+	exec := newTestExecutor(t, &fakeSandbox{
+		executeFunc: func(sandbox.ExecuteRequest) (sandbox.ExecuteResult, error) {
+			t.Fatal("sandbox called after a file read failed")
+			return sandbox.ExecuteResult{}, nil
+		},
+	}, 1)
+	readErr := errors.New("incomplete input")
+	_, err := exec.Run(t.Context(), RunRequest{
+		Artifact: Artifact{Name: "checker"},
+		Files:    []File{{Name: "input.txt", Content: iotest.ErrReader(readErr)}},
+	})
+	require.ErrorIs(t, err, readErr)
+	assert.ErrorContains(t, err, "input.txt")
+}
+
 func TestExecutor_CompileAndRunIsolation(t *testing.T) {
 	sb := &fakeSandbox{}
 	exec := newTestExecutor(t, sb, 1)
@@ -231,9 +249,15 @@ func TestExecutor_CompileAndRunIsolation(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(req.MountDir.HostPath, "program"))
 		require.NoError(t, err)
 		assert.Equal(t, "binary", string(data))
+		input, err := os.ReadFile(filepath.Join(req.MountDir.HostPath, "input.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "42\x00\n", string(input))
 		return sandbox.ExecuteResult{Verdict: sandbox.VerdictOK}, nil
 	}
-	_, err = exec.Run(t.Context(), RunRequest{Artifact: *compiled.Artifact})
+	_, err = exec.Run(t.Context(), RunRequest{
+		Artifact: *compiled.Artifact,
+		Files:    []File{{Name: "input.txt", Content: strings.NewReader("42\x00\n")}},
+	})
 	require.NoError(t, err)
 }
 

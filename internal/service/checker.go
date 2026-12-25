@@ -195,9 +195,9 @@ func (c *compiledChecker) Check(
 	runOut, err := c.executor.Run(ctx, execution.RunRequest{
 		Artifact: c.artifact,
 		Files: []execution.File{
-			{Name: checkerInputFileName, Content: []byte(input), Mode: 0o644},
-			{Name: checkerOutputFileName, Content: []byte(actualOutput), Mode: 0o644},
-			{Name: checkerAnswerFileName, Content: []byte(expectedOutput), Mode: 0o644},
+			{Name: checkerInputFileName, Content: strings.NewReader(input), Mode: 0o644},
+			{Name: checkerOutputFileName, Content: strings.NewReader(actualOutput), Mode: 0o644},
+			{Name: checkerAnswerFileName, Content: strings.NewReader(expectedOutput), Mode: 0o644},
 		},
 		ImageRef: checkerRunImageRef,
 		Command: []string{

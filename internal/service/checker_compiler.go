@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,8 +86,8 @@ func (c *checkerCompiler) compileUncached(ctx context.Context, source []byte) (e
 	profile := c.profile
 	compileOut, err := c.executor.Compile(ctx, execution.CompileRequest{
 		Files: []execution.File{
-			{Name: profile.SourceFile, Content: source, Mode: 0o644},
-			{Name: testlibHeaderKey, Content: c.testlibHeader, Mode: 0o644},
+			{Name: profile.SourceFile, Content: bytes.NewReader(source), Mode: 0o644},
+			{Name: testlibHeaderKey, Content: bytes.NewReader(c.testlibHeader), Mode: 0o644},
 		},
 		ImageRef:     profile.ImageRef,
 		Command:      profile.BuildCommand,

@@ -1,8 +1,10 @@
 package execution
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -29,11 +31,13 @@ func (w *workspace) dir() string {
 
 func (w *workspace) writeFiles(files []File) error {
 	for _, file := range files {
-		fileMode := file.Mode
-		if fileMode == 0 {
-			fileMode = 0o644
+		mode := cmp.Or(file.Mode, 0o644)
+		dst, err := w.root.OpenFile(file.Name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if err == nil {
+			_, copyErr := io.Copy(dst, file.Content)
+			err = errors.Join(copyErr, dst.Close())
 		}
-		if err := w.root.WriteFile(file.Name, file.Content, fileMode); err != nil {
+		if err != nil {
 			return fmt.Errorf("write file %q: %w", file.Name, err)
 		}
 	}

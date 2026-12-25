@@ -2,6 +2,7 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,10 +23,10 @@ type Artifact struct {
 	Mode os.FileMode
 }
 
-// File describes a file available to a compilation or run.
+// File describes a file whose content is read once when staging a compilation or run.
 type File struct {
 	Name    string
-	Content []byte
+	Content io.Reader
 	Mode    os.FileMode
 }
 
@@ -146,7 +147,7 @@ func (e *executor) Compile(ctx context.Context, req CompileRequest) (CompileResu
 // Run executes a compiled artifact in a read-only, seccomp-restricted workspace.
 func (e *executor) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	files := make([]File, 1, len(req.Files)+1)
-	files[0] = File{Name: req.Artifact.Name, Content: req.Artifact.Data, Mode: req.Artifact.Mode}
+	files[0] = File{Name: req.Artifact.Name, Content: bytes.NewReader(req.Artifact.Data), Mode: req.Artifact.Mode}
 	files = append(files, req.Files...)
 
 	return withWorkspace(ctx, e.sem, files, func(ws *workspace) (RunResult, error) {

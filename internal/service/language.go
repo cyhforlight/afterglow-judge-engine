@@ -77,7 +77,7 @@ func (l *resolvedLanguage) Compile(
 	compileOut, err := l.executor.Compile(ctx, execution.CompileRequest{
 		Files: []execution.File{{
 			Name:    config.SourceFile,
-			Content: []byte(sourceCode),
+			Content: strings.NewReader(sourceCode),
 			Mode:    0o644,
 		}},
 		ImageRef:     config.ImageRef,
