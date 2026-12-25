@@ -30,26 +30,10 @@ const (
 	checkerMemoryLimitMB  = 256
 )
 
-// checker owns shared compilation state and provides source snapshots for compilation.
-type checker interface {
-	Source(choice checkerChoice) (checkerSource, error)
-}
-
-// checkerSource holds the source bytes for one checker and can compile them.
-type checkerSource interface {
-	Compile(ctx context.Context) (checkerCompilation, error)
-}
-
-// preparedChecker checks outputs using one compiled checker artifact.
-// Check is safe for concurrent calls.
-type preparedChecker interface {
-	Check(ctx context.Context, input, actualOutput, expectedOutput string) (checkerResult, error)
-}
-
 type checkerCompilation struct {
 	status  model.JudgeStatus
 	log     string
-	checker preparedChecker
+	checker *compiledChecker
 }
 
 func (c checkerCompilation) compileResult() model.CompileResult {
@@ -61,6 +45,7 @@ type checkerResult struct {
 	Message string
 }
 
+// checkerEngine owns the shared compilation cache and snapshots sources for each request.
 type checkerEngine struct {
 	compiler   *checkerCompiler
 	bundledFS  fs.FS
@@ -73,6 +58,7 @@ type checkerSnapshot struct {
 	source   []byte
 }
 
+// A compiledChecker can check several test cases concurrently.
 type compiledChecker struct {
 	failureVerdict model.Verdict
 	executor       execution.Executor
@@ -99,7 +85,7 @@ type checkerChoice struct {
 	value string
 }
 
-func newChecker(executor execution.Executor, bundledFS, externalFS fs.FS) (checker, error) {
+func newChecker(executor execution.Executor, bundledFS, externalFS fs.FS) (*checkerEngine, error) {
 	testlibHeader, err := fs.ReadFile(bundledFS, testlibHeaderKey)
 	if err != nil {
 		return nil, fmt.Errorf("checker dependency %q is not available: %w", testlibHeaderKey, err)
@@ -121,7 +107,7 @@ func newChecker(executor execution.Executor, bundledFS, externalFS fs.FS) (check
 	}, nil
 }
 
-func (c *checkerEngine) Source(choice checkerChoice) (checkerSource, error) {
+func (c *checkerEngine) Source(choice checkerChoice) (*checkerSnapshot, error) {
 	source, err := c.readSource(choice)
 	if err != nil {
 		return nil, err

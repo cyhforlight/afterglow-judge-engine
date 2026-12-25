@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -51,56 +50,6 @@ func (e *programExecutorFake) Run(_ context.Context, req execution.RunRequest) (
 	return e.runResult, e.runErr
 }
 
-type fakeChecker struct {
-	materializeErr   error
-	prepared         fakePreparedChecker
-	materializeCalls atomic.Int32
-}
-
-func (c *fakeChecker) Source(checkerChoice) (checkerSource, error) {
-	c.materializeCalls.Add(1)
-	if c.materializeErr != nil {
-		return nil, c.materializeErr
-	}
-	return c, nil
-}
-
-func (c *fakeChecker) Compile(context.Context) (checkerCompilation, error) {
-	return checkerCompilation{checker: &c.prepared, status: model.JudgeStatusOK}, nil
-}
-
-type checkerCall struct {
-	input          string
-	actualOutput   string
-	expectedOutput string
-}
-
-type fakePreparedChecker struct {
-	mu      sync.Mutex
-	results map[string]checkerResult
-	calls   []checkerCall
-}
-
-func (c *fakePreparedChecker) Check(
-	_ context.Context,
-	input string,
-	actualOutput string,
-	expectedOutput string,
-) (checkerResult, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.calls = append(c.calls, checkerCall{
-		input:          input,
-		actualOutput:   actualOutput,
-		expectedOutput: expectedOutput,
-	})
-	if result, ok := c.results[actualOutput]; ok {
-		return result, nil
-	}
-	return checkerResult{Verdict: model.VerdictOK}, nil
-}
-
 func testFileSystem(files map[string][]byte) fstest.MapFS {
 	fsys := make(fstest.MapFS, len(files))
 	for name, data := range files {
@@ -113,22 +62,20 @@ func userOKRunResult(stdout string) execution.RunResult {
 	return execution.RunResult{ExitCode: 0, Stdout: stdout, Verdict: model.VerdictOK}
 }
 
-func newTestJudgeEngine(executor execution.Executor, checkerModule checker) *JudgeEngine {
-	return newTestJudgeEngineWithExternalResources(executor, checkerModule, nil)
-}
-
-func newTestJudgeEngineWithExternalResources(
-	executor execution.Executor,
-	checkerModule checker,
+func newTestJudgeEngine(
+	t *testing.T,
+	program *programExecutorFake,
+	checker *checkerExecutorFake,
 	externalFS fs.FS,
 ) *JudgeEngine {
-	if executor == nil {
-		executor = newProgramExecutorFake()
+	t.Helper()
+	if program == nil {
+		program = newProgramExecutorFake()
 	}
-	if checkerModule == nil {
-		checkerModule = &fakeChecker{}
+	if checker == nil {
+		checker = newCheckerExecutorFake()
 	}
-	return newJudgeEngine(executor, checkerModule, externalFS, 10)
+	return newJudgeEngine(program, newUnitChecker(t, checker, externalFS), externalFS, 10)
 }
 
 func baseJudgeRequest(testCases ...model.JudgeTestCase) model.JudgeRequest {
@@ -154,7 +101,7 @@ func judgeSuccessfully(t *testing.T, engine *JudgeEngine, req model.JudgeRequest
 
 func TestJudgeEngine_CompileError(t *testing.T) {
 	executor := &programExecutorFake{compileResult: execution.CompileResult{Log: "compile failed"}}
-	engine := newTestJudgeEngine(executor, nil)
+	engine := newTestJudgeEngine(t, executor, nil, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest())
 
@@ -167,7 +114,7 @@ func TestJudgeEngine_CompileError(t *testing.T) {
 
 func TestJudgeEngine_CompilerInfraError(t *testing.T) {
 	executor := &programExecutorFake{compileErr: errors.New("boom")}
-	engine := newTestJudgeEngine(executor, nil)
+	engine := newTestJudgeEngine(t, executor, nil, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest())
 
@@ -184,13 +131,13 @@ func TestJudgeEngine_MultipleTestCases_MixedResults(t *testing.T) {
 		"3\n": {Verdict: model.VerdictTLE, ExitCode: 124},
 		"4\n": userOKRunResult("8\n"),
 	}
-	checkerModule := &fakeChecker{}
-	checkerModule.prepared.results = map[string]checkerResult{
+	checker := newCheckerExecutorFake()
+	checker.resultsByOutput = map[string]execution.RunResult{
 		"2\n": {Verdict: model.VerdictOK},
-		"4\n": {Verdict: model.VerdictUKE, Message: "checker timed out"},
-		"8\n": {Verdict: model.VerdictWA, Message: "4th lines differ"},
+		"4\n": {Verdict: model.VerdictTLE, ExtraInfo: "checker timed out"},
+		"8\n": {Verdict: model.VerdictRE, ExitCode: 1, Stderr: "4th lines differ"},
 	}
-	engine := newTestJudgeEngine(executor, checkerModule)
+	engine := newTestJudgeEngine(t, executor, checker, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(
 		model.JudgeTestCase{InputText: "1\n", ExpectedOutput: "2\n"},
@@ -213,7 +160,7 @@ func TestJudgeEngine_MultipleTestCases_MixedResults(t *testing.T) {
 
 func TestJudgeEngine_InlineCheckerCompileInfrastructureErrorReturnsNoCaseResults(t *testing.T) {
 	executor := &checkerExecutorFake{compileErr: errors.New("compiler unavailable")}
-	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, nil))
+	engine := newTestJudgeEngine(t, nil, executor, nil)
 	req := baseJudgeRequest()
 	req.CheckerSourceCode = testCheckerSource
 
@@ -241,7 +188,7 @@ func TestJudgeEngine_CheckerCompileFailureClassifiedBySource(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			executor := &checkerExecutorFake{compileResult: execution.CompileResult{Log: "syntax error"}}
-			engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, externalFS))
+			engine := newTestJudgeEngine(t, nil, executor, externalFS)
 			req := baseJudgeRequest()
 			req.Checker, req.CheckerSourceCode = tt.checker, tt.source
 
@@ -263,7 +210,7 @@ func TestJudgeEngine_SharedCheckerArtifactPreservesFailureAttribution(t *testing
 		compileResult: successfulCheckerCompile(),
 		runResult:     execution.RunResult{Verdict: model.VerdictTLE, ExtraInfo: "checker timed out"},
 	}
-	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, externalFS))
+	engine := newTestJudgeEngine(t, nil, executor, externalFS)
 
 	tests := []struct {
 		name        string
@@ -304,7 +251,7 @@ func TestJudgeEngine_SharedCheckerArtifactPreservesFailureAttribution(t *testing
 func TestJudgeEngine_TestDataMaterializeFailureRejectsBeforeCompile(t *testing.T) {
 	executor := newProgramExecutorFake()
 	externalFS := testFileSystem(map[string][]byte{"test.in": []byte("input")})
-	engine := newTestJudgeEngineWithExternalResources(executor, nil, externalFS)
+	engine := newTestJudgeEngine(t, executor, nil, externalFS)
 
 	result, err := engine.Judge(t.Context(), baseJudgeRequest(
 		model.JudgeTestCase{ExpectedOutput: "output"},
@@ -317,18 +264,17 @@ func TestJudgeEngine_TestDataMaterializeFailureRejectsBeforeCompile(t *testing.T
 }
 
 func TestJudgeEngine_RejectsUnmaterializableRequest(t *testing.T) {
+	missingChecker := baseJudgeRequest()
+	missingChecker.Checker = "missing"
 	tests := []struct {
-		name           string
-		req            model.JudgeRequest
-		materializeErr error
-		externalFS     fs.FS
-		wantErr        string
+		name    string
+		req     model.JudgeRequest
+		wantErr string
 	}{
 		{
-			name:           "checker materialization error",
-			req:            baseJudgeRequest(),
-			materializeErr: errors.New("checker dependency missing"),
-			wantErr:        "checker dependency missing",
+			name:    "checker missing",
+			req:     missingChecker,
+			wantErr: `builtin checker "missing" is not available`,
 		},
 		{
 			name: "external input requires resources",
@@ -342,13 +288,14 @@ func TestJudgeEngine_RejectsUnmaterializableRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkerModule := &fakeChecker{materializeErr: tt.materializeErr}
-			engine := newTestJudgeEngineWithExternalResources(nil, checkerModule, tt.externalFS)
+			executor := newProgramExecutorFake()
+			engine := newTestJudgeEngine(t, executor, nil, nil)
 
 			result, err := engine.Judge(t.Context(), tt.req)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 			assert.Zero(t, result)
+			assert.Zero(t, executor.compileCalls.Load())
 		})
 	}
 }
@@ -386,7 +333,7 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := baseJudgeRequest()
 			tt.mutate(&req)
-			engine := newTestJudgeEngine(nil, nil)
+			engine := newTestJudgeEngine(t, nil, nil, nil)
 
 			result, err := engine.Judge(t.Context(), req)
 			assert.Zero(t, result)
@@ -398,33 +345,33 @@ func TestJudgeEngine_RejectsMalformedRequest(t *testing.T) {
 func TestJudgeEngine_UserRuntimeErrorSkipsChecker(t *testing.T) {
 	executor := newProgramExecutorFake()
 	executor.runResult = execution.RunResult{Verdict: model.VerdictTLE, ExitCode: 124}
-	checkerModule := &fakeChecker{}
-	engine := newTestJudgeEngine(executor, checkerModule)
+	checker := newCheckerExecutorFake()
+	engine := newTestJudgeEngine(t, executor, checker, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
 
 	require.Len(t, result.Cases, 1)
 	assert.Equal(t, model.VerdictTLE, result.Cases[0].Verdict)
-	assert.Empty(t, checkerModule.prepared.calls)
+	assert.Empty(t, checker.runs)
 }
 
 func TestJudgeEngine_UserRunInfrastructureErrorMarksCaseUnknown(t *testing.T) {
 	executor := newProgramExecutorFake()
 	executor.runErr = errors.New("sandbox unavailable")
-	checkerModule := &fakeChecker{}
-	engine := newTestJudgeEngine(executor, checkerModule)
+	checker := newCheckerExecutorFake()
+	engine := newTestJudgeEngine(t, executor, checker, nil)
 
 	result := judgeSuccessfully(t, engine, baseJudgeRequest(model.JudgeTestCase{}))
 
 	require.Len(t, result.Cases, 1)
 	assert.Equal(t, model.VerdictUKE, result.Cases[0].Verdict)
 	assert.Contains(t, result.Cases[0].ExtraInfo, "infrastructure error: sandbox unavailable")
-	assert.Empty(t, checkerModule.prepared.calls)
+	assert.Empty(t, checker.runs)
 }
 
 func TestJudgeEngine_InlineCheckerInfrastructureErrorRemainsSystemError(t *testing.T) {
 	executor := &checkerExecutorFake{compileResult: successfulCheckerCompile(), runErr: errors.New("sandbox boom")}
-	engine := newTestJudgeEngine(nil, newUnitChecker(t, executor, nil))
+	engine := newTestJudgeEngine(t, nil, executor, nil)
 	req := baseJudgeRequest()
 	req.CheckerSourceCode = testCheckerSource
 
@@ -450,10 +397,10 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 		"test.in":  []byte("input data"),
 		"test.out": []byte("expected output"),
 	})
-	checkerModule := &fakeChecker{}
+	checker := newCheckerExecutorFake()
 	executor := newProgramExecutorFake()
-	executor.results = map[string]execution.RunResult{"input data": userOKRunResult("expected output")}
-	engine := newTestJudgeEngineWithExternalResources(executor, checkerModule, fakeResources)
+	executor.results = map[string]execution.RunResult{"input data": userOKRunResult("program output")}
+	engine := newTestJudgeEngine(t, executor, checker, fakeResources)
 	req := baseJudgeRequest(model.JudgeTestCase{
 		InputFile:          "test.in",
 		ExpectedOutputFile: "test.out",
@@ -462,9 +409,10 @@ func TestJudgeEngine_MaterializesExternalTestCase(t *testing.T) {
 	result := judgeSuccessfully(t, engine, req)
 
 	assert.Equal(t, model.JudgeStatusOK, result.Status)
-	assert.Equal(t, []checkerCall{{
-		input:          "input data",
-		actualOutput:   "expected output",
-		expectedOutput: "expected output",
-	}}, checkerModule.prepared.calls)
+	require.Len(t, checker.runs, 1)
+	assert.Equal(t, map[string]string{
+		checkerInputFileName:  "input data",
+		checkerOutputFileName: "program output",
+		checkerAnswerFileName: "expected output",
+	}, checker.runs[0])
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -19,11 +20,22 @@ import (
 )
 
 type checkerExecutorFake struct {
+	mu              sync.Mutex
+	compileRequests []execution.CompileRequest
+	runs            []map[string]string
+
 	compileResult   execution.CompileResult
 	compileErr      error
-	compileRequests []execution.CompileRequest
 	runResult       execution.RunResult
 	runErr          error
+	resultsByOutput map[string]execution.RunResult
+}
+
+func newCheckerExecutorFake() *checkerExecutorFake {
+	return &checkerExecutorFake{
+		compileResult: successfulCheckerCompile(),
+		runResult:     execution.RunResult{Verdict: model.VerdictOK},
+	}
 }
 
 type gatedCheckerExecutor struct {
@@ -38,14 +50,30 @@ func (e *checkerExecutorFake) Compile(
 	_ context.Context,
 	req execution.CompileRequest,
 ) (execution.CompileResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.compileRequests = append(e.compileRequests, req)
 	return e.compileResult, e.compileErr
 }
 
 func (e *checkerExecutorFake) Run(
 	_ context.Context,
-	_ execution.RunRequest,
+	req execution.RunRequest,
 ) (execution.RunResult, error) {
+	files := make(map[string]string, len(req.Files))
+	for _, f := range req.Files {
+		content, err := io.ReadAll(f.Content)
+		if err != nil {
+			return execution.RunResult{}, err
+		}
+		files[f.Name] = string(content)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.runs = append(e.runs, files)
+	if result, ok := e.resultsByOutput[files[checkerOutputFileName]]; ok {
+		return result, nil
+	}
 	return e.runResult, e.runErr
 }
 
@@ -85,7 +113,7 @@ func checkerTestFS() fstest.MapFS {
 	})
 }
 
-func newUnitChecker(t *testing.T, executor execution.Executor, externalFS fs.FS) checker {
+func newUnitChecker(t *testing.T, executor execution.Executor, externalFS fs.FS) *checkerEngine {
 	t.Helper()
 
 	checkerModule, err := newChecker(executor, checkerTestFS(), externalFS)
@@ -93,7 +121,7 @@ func newUnitChecker(t *testing.T, executor execution.Executor, externalFS fs.FS)
 	return checkerModule
 }
 
-func sourceChecker(t *testing.T, checkerModule checker, choice checkerChoice) checkerSource {
+func sourceChecker(t *testing.T, checkerModule *checkerEngine, choice checkerChoice) *checkerSnapshot {
 	t.Helper()
 
 	src, err := checkerModule.Source(choice)
@@ -191,11 +219,9 @@ func TestCheckerEngine_SourceInlineSource(t *testing.T) {
 	const source = "  #include \"testlib.h\"\n"
 
 	engine := &checkerEngine{}
-	plan, err := engine.Source(checkerChoice{kind: checkerInline, value: source})
+	snapshot, err := engine.Source(checkerChoice{kind: checkerInline, value: source})
 	require.NoError(t, err)
 
-	snapshot, ok := plan.(*checkerSnapshot)
-	require.True(t, ok)
 	assert.Equal(t, source, string(snapshot.source))
 }
 

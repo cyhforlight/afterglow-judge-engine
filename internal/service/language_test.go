@@ -44,7 +44,7 @@ func TestJudgeEngine_LanguageSpecificRuntimeErrors(t *testing.T) {
 			req := baseJudgeRequest()
 			req.Language = tt.language
 
-			result := judgeSuccessfully(t, newTestJudgeEngine(executor, nil), req)
+			result := judgeSuccessfully(t, newTestJudgeEngine(t, executor, nil, nil), req)
 
 			require.Len(t, result.Cases, 1)
 			assert.Equal(t, tt.wantVerdict, result.Cases[0].Verdict)

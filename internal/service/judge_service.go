@@ -20,7 +20,7 @@ const maxTestCases = 64
 // JudgeEngine handles full judge orchestration.
 type JudgeEngine struct {
 	executor       execution.Executor
-	checker        checker
+	checker        *checkerEngine
 	externalFS     fs.FS
 	concurrencySem *semaphore.Weighted
 }
@@ -31,7 +31,7 @@ type judgePlan struct {
 	memoryLimit uint32
 	cases       []caseData
 	compiler    *resolvedLanguage
-	checker     checkerSource
+	checker     *checkerSnapshot
 }
 
 type caseData struct {
@@ -60,7 +60,7 @@ func NewJudgeEngine(
 
 func newJudgeEngine(
 	executor execution.Executor,
-	checkerModule checker,
+	checkerModule *checkerEngine,
 	externalFS fs.FS,
 	maxConcurrent int,
 ) *JudgeEngine {
@@ -257,7 +257,7 @@ func executeJudgePlan(ctx context.Context, plan judgePlan) model.JudgeResult {
 // caseRunner holds the shared state for running all test cases in one judge session.
 type caseRunner struct {
 	program   *compiledProgram
-	checker   preparedChecker
+	checker   *compiledChecker
 	timeLimit uint32
 	memLimit  uint32
 }

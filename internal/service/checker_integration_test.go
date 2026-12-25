@@ -21,7 +21,7 @@ type checkerScenario struct {
 	rejectedOutput string
 }
 
-func newCheckerForTest(t *testing.T, executor execution.Executor, externalFS fs.FS) checker {
+func newCheckerForTest(t *testing.T, executor execution.Executor, externalFS fs.FS) *checkerEngine {
 	t.Helper()
 
 	bundledFS, err := resource.NewBundled()
@@ -31,7 +31,7 @@ func newCheckerForTest(t *testing.T, executor execution.Executor, externalFS fs.
 	return checkerModule
 }
 
-func prepareCheckerForTest(ctx context.Context, t *testing.T, checkerModule checker, reference string) preparedChecker {
+func prepareCheckerForTest(ctx context.Context, t *testing.T, checkerModule *checkerEngine, reference string) *compiledChecker {
 	t.Helper()
 
 	choice, err := resolveChecker(reference, "")
@@ -47,7 +47,7 @@ func prepareCheckerForTest(ctx context.Context, t *testing.T, checkerModule chec
 func checkForTest(
 	ctx context.Context,
 	t *testing.T,
-	prepared preparedChecker,
+	prepared *compiledChecker,
 	inputText string,
 	actualOutput string,
 	expectedOutput string,

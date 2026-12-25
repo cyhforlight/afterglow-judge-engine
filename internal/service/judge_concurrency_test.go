@@ -17,11 +17,16 @@ import (
 
 type gatedReadFS struct {
 	fs.ReadFileFS
-	release <-chan struct{}
-	active  atomic.Int32
+	release      <-chan struct{}
+	active       atomic.Int32
+	checkerReads atomic.Int32
 }
 
 func (f *gatedReadFS) ReadFile(name string) ([]byte, error) {
+	if name == "custom.cpp" {
+		f.checkerReads.Add(1)
+		return f.ReadFileFS.ReadFile(name)
+	}
 	f.active.Add(1)
 	defer f.active.Add(-1)
 
@@ -32,18 +37,21 @@ func (f *gatedReadFS) ReadFile(name string) ([]byte, error) {
 func newGatedReadFS(release <-chan struct{}) *gatedReadFS {
 	return &gatedReadFS{
 		ReadFileFS: fstest.MapFS{
-			"test.in":  &fstest.MapFile{Data: []byte("input")},
-			"test.out": &fstest.MapFile{Data: []byte("output")},
+			"custom.cpp": &fstest.MapFile{Data: []byte(testCheckerSource)},
+			"test.in":    &fstest.MapFile{Data: []byte("input")},
+			"test.out":   &fstest.MapFile{Data: []byte("output")},
 		},
 		release: release,
 	}
 }
 
 func externalFileJudgeRequest() model.JudgeRequest {
-	return baseJudgeRequest(model.JudgeTestCase{
+	req := baseJudgeRequest(model.JudgeTestCase{
 		InputFile:          "test.in",
 		ExpectedOutputFile: "test.out",
 	})
+	req.Checker = "external:custom.cpp"
+	return req
 }
 
 // TestJudgeEngine_ConcurrencyLimit verifies that materialization is covered by the Judge limit.
@@ -54,11 +62,10 @@ func TestJudgeEngine_ConcurrencyLimit(t *testing.T) {
 
 		release := make(chan struct{})
 		externalFS := newGatedReadFS(release)
-		checkerModule := &fakeChecker{}
 
 		engine := newJudgeEngine(
 			newProgramExecutorFake(),
-			checkerModule,
+			newUnitChecker(t, newCheckerExecutorFake(), externalFS),
 			externalFS,
 			maxConcurrent,
 		)
@@ -74,7 +81,7 @@ func TestJudgeEngine_ConcurrencyLimit(t *testing.T) {
 
 		synctest.Wait()
 		assert.Equal(t, int32(maxConcurrent), externalFS.active.Load())
-		assert.Equal(t, int32(maxConcurrent), checkerModule.materializeCalls.Load())
+		assert.Equal(t, int32(maxConcurrent), externalFS.checkerReads.Load())
 
 		close(release)
 		synctest.Wait()
@@ -93,7 +100,7 @@ func TestJudgeEngine_ConcurrencyTimeout(t *testing.T) {
 
 		engine := newJudgeEngine(
 			newProgramExecutorFake(),
-			&fakeChecker{},
+			newUnitChecker(t, newCheckerExecutorFake(), externalFS),
 			externalFS,
 			1,
 		)
